@@ -1,0 +1,1 @@
+$(cat /mnt/archil/buffy/work/ws-tmp/supabase/functions/month-plans/standalone.ts)
