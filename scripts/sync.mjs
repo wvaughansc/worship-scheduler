@@ -1,0 +1,399 @@
+// Sync Planning Center (read-only) into Supabase for the worship scheduler.
+//
+//   node scripts/sync.mjs [--month YYYY-MM] [--folder <service type id or name>] [--dry-run]
+//
+// - Lists service types -> service_types (folders). New rows start disabled unless
+//   they match the Greer adult service.
+// - Snapshots all Planning Center people -> pco_people (for the rules search box).
+// - For each target folder: team roster, rules (seeds Greer rules or empty rules if
+//   none), plans + blockouts + other assignments, builds the month's proposal and
+//   upserts it into schedules. Never writes to Planning Center.
+import fs from 'fs';
+import path from 'path';
+import { PcoClient } from './pco.mjs';
+import { buildProposal } from '../engine/engine.js';
+import { greerRulesForFolder, emptyRules } from '../engine/rules.js';
+import {
+  defaultPlanMonth,
+  parseMonth,
+  prevMonth,
+  nextMonth,
+  monthRange,
+  addDays,
+  localDate,
+  pad2,
+} from '../engine/dates.js';
+
+function argValue(flag, fallback = '') {
+  const i = process.argv.indexOf(flag);
+  return i !== -1 && process.argv[i + 1] ? process.argv[i + 1] : fallback;
+}
+
+function isGreerAdult(name) {
+  const n = String(name || '');
+  if (/student|forge|youth|kids|children|middle|high\s*school/i.test(n)) return false;
+  return /greer/i.test(n) && /(9\s*&\s*11|9\s*am|adult|sunday|worship)/i.test(n);
+}
+
+function statusWord(raw) {
+  const s = String(raw || '').trim().toUpperCase();
+  if (s === 'C' || s.startsWith('CONFIRM')) return 'confirmed';
+  if (s === 'U' || s.startsWith('UNCONFIRM') || s.startsWith('PEND')) return 'unconfirmed';
+  if (s === 'D' || s.startsWith('DECLIN')) return 'declined';
+  return '';
+}
+
+function isDeclinedStatus(raw) {
+  const s = String(raw || '').trim().toUpperCase();
+  return s === 'D' || s.startsWith('DECLIN');
+}
+
+function uniq(list) {
+  const out = [];
+  for (const x of list) if (x && !out.includes(x)) out.push(x);
+  return out;
+}
+
+// ---------- Supabase (service role, server side only) ----------
+
+class SupabaseAdmin {
+  constructor(url, key) {
+    this.url = String(url || '').replace(/\/+$/, '');
+    this.key = String(key || '');
+    if (!this.url || !this.key) throw new Error('Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY');
+  }
+
+  headers(extra = {}) {
+    return {
+      apikey: this.key,
+      Authorization: `Bearer ${this.key}`,
+      'Content-Type': 'application/json',
+      ...extra,
+    };
+  }
+
+  async get(pathAndQuery) {
+    const res = await fetch(`${this.url}/rest/v1/${pathAndQuery}`, { headers: this.headers() });
+    if (!res.ok) throw new Error(`Supabase GET ${pathAndQuery} -> ${res.status} ${await res.text()}`);
+    return res.json();
+  }
+
+  async upsert(table, rows, onConflict, options = {}) {
+    const list = Array.isArray(rows) ? rows : [rows];
+    if (!list.length) return;
+    const q = onConflict ? `?on_conflict=${encodeURIComponent(onConflict)}` : '';
+    const prefer = `resolution=merge-duplicates,return=${options.returning ? 'representation' : 'minimal'}`;
+    const res = await fetch(`${this.url}/rest/v1/${table}${q}`, {
+      method: 'POST',
+      headers: this.headers({ Prefer: prefer }),
+      body: JSON.stringify(list),
+    });
+    if (!res.ok) throw new Error(`Supabase upsert ${table} -> ${res.status} ${await res.text()}`);
+    if (options.returning) return res.json();
+  }
+
+  async insert(table, rows) {
+    const list = Array.isArray(rows) ? rows : [rows];
+    const res = await fetch(`${this.url}/rest/v1/${table}`, {
+      method: 'POST',
+      headers: this.headers({ Prefer: 'return=minimal' }),
+      body: JSON.stringify(list),
+    });
+    if (!res.ok) throw new Error(`Supabase insert ${table} -> ${res.status} ${await res.text()}`);
+  }
+}
+
+async function upsertBatched(db, table, rows, onConflict, batchSize = 400) {
+  for (let i = 0; i < rows.length; i += batchSize) {
+    await db.upsert(table, rows.slice(i, i + batchSize), onConflict);
+  }
+}
+
+// ---------- Main ----------
+
+async function main() {
+  const monthArg = (argValue('--month') || process.env.MONTH || '').trim();
+  const month = monthArg || defaultPlanMonth();
+  parseMonth(month);
+  const folderArg = (argValue('--folder') || process.env.FOLDER || '').trim();
+  const dryRun = process.argv.includes('--dry-run');
+  const outDir = argValue('--out', 'out');
+
+  const pco = new PcoClient({
+    id: process.env.PCO_CLIENT_ID,
+    secret: process.env.PCO_CLIENT_SECRET,
+    base: (process.env.PCO_API_BASE || 'https://api.planningcenteronline.com/services/v2').replace(/\/+$/, ''),
+  });
+  const db = dryRun ? null : new SupabaseAdmin(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY);
+
+  const prev = prevMonth(month);
+  const next = nextMonth(month);
+  const prevRange = monthRange(prev);
+  const targetRange = monthRange(month);
+  const nextBoundary = `${next}-10`;
+  const windowStart = prevRange.start;
+
+  console.log(`Planning month: ${month} (${dryRun ? 'dry run' : 'writing to Supabase'})`);
+
+  // 1. Service types (folders)
+  const pcoTypes = await pco.serviceTypes();
+  console.log(`Planning Center service types: ${pcoTypes.length}`);
+  let folders;
+  if (db) {
+    const existing = await db.get('service_types?select=id,name,enabled&order=name.asc');
+    const existingIds = new Set(existing.map((r) => r.id));
+    const fresh = pcoTypes.filter((t) => !existingIds.has(t.id));
+    if (fresh.length) {
+      await db.upsert(
+        'service_types',
+        fresh.map((t) => ({ id: t.id, name: t.name, enabled: isGreerAdult(t.name), sort: 0 })),
+        'id'
+      );
+    }
+    if (pcoTypes.length) {
+      await db.upsert(
+        'service_types',
+        pcoTypes.map((t) => ({ id: t.id, name: t.name })),
+        'id'
+      );
+    }
+    folders = await db.get('service_types?select=*&order=name.asc');
+  } else {
+    folders = pcoTypes.map((t) => ({ ...t, enabled: isGreerAdult(t.name), roster: [], positions: [] }));
+  }
+
+  const targets = folders.filter((f) => {
+    if (!folderArg) return f.enabled;
+    const a = folderArg.toLowerCase();
+    return f.id === folderArg || String(f.name || '').toLowerCase().includes(a);
+  });
+  if (!targets.length) {
+    console.log('No folders to build. Enable folders in the app (Access tab) or pass --folder.');
+    return;
+  }
+  console.log(`Folders to build: ${targets.map((f) => `${f.name} (${f.id})`).join(', ')}`);
+
+  // 2. All Planning Center people (for the rules search box and name resolution)
+  const allPeople = await pco.allPeople();
+  console.log(`Planning Center people: ${allPeople.length}`);
+  const personNameById = new Map(allPeople.map((p) => [p.id, p.fullName]));
+  const personIdByName = new Map();
+  for (const p of allPeople) {
+    const key = p.fullName.toLowerCase();
+    if (!personIdByName.has(key)) personIdByName.set(key, p.id);
+  }
+  if (db) {
+    const now = new Date().toISOString();
+    await upsertBatched(
+      db,
+      'pco_people',
+      allPeople.map((p) => ({ id: p.id, full_name: p.fullName, updated_at: now })),
+      'id'
+    );
+  }
+
+  const results = [];
+
+  for (const folder of targets) {
+    console.log(`\n== ${folder.name} (${folder.id}) ==`);
+    const serviceTypeId = String(folder.id);
+
+    // 3. Plans for previous month through the start of next month.
+    const plans = await pco.plansWindow(serviceTypeId, `${windowStart}T00:00:00Z`, nextBoundary);
+    console.log(`Plans in window ${windowStart}..${nextBoundary}: ${plans.length}`);
+    const planTimesCache = new Map();
+    const getPlanTimes = async (stId, planId) => {
+      const key = `${stId}:${planId}`;
+      if (!planTimesCache.has(key)) planTimesCache.set(key, await pco.planTimes(stId, planId));
+      return planTimesCache.get(key);
+    };
+
+    const planRecords = [];
+    const positionsFromPlans = new Map(); // personId -> [positions]
+    const namesFromPlans = new Map(); // personId -> name
+    for (const plan of plans) {
+      const times = await getPlanTimes(serviceTypeId, plan.id);
+      let rows = [];
+      try {
+        rows = await pco.teamMembers(serviceTypeId, plan.id);
+      } catch (err) {
+        console.warn(`  team members failed for plan ${plan.id}: ${err.message}`);
+      }
+      const members = [];
+      for (const m of rows) {
+        const a = m.attributes || {};
+        const rel = (m.relationships && m.relationships.person && m.relationships.person.data) || null;
+        const personId = rel ? String(rel.id) : a.person_id ? String(a.person_id) : '';
+        const name = (personId && personNameById.get(personId)) || String(a.name || '').replace(/\s+/g, ' ').trim();
+        if (!name) continue;
+        const position = String(a.team_position_name || '').replace(/\s+/g, ' ').trim();
+        if (personId) {
+          namesFromPlans.set(personId, name);
+          if (position && !/shadow/i.test(position)) {
+            if (!positionsFromPlans.has(personId)) positionsFromPlans.set(personId, []);
+            positionsFromPlans.get(personId).push(position);
+          }
+        }
+        members.push({
+          name,
+          pcoName: a.name || name,
+          personId,
+          position,
+          status: statusWord(a.status),
+          statusRaw: a.status || '',
+        });
+      }
+      planRecords.push({ id: plan.id, date: plan.date, title: plan.title, times, members });
+    }
+
+    // 4. Roster = everyone on the folder's teams in Planning Center.
+    let teamRoster = [];
+    try {
+      teamRoster = await pco.roster(serviceTypeId);
+    } catch (err) {
+      console.warn(`  team roster failed: ${err.message}`);
+    }
+    const rosterByPerson = new Map();
+    for (const r of teamRoster) {
+      if (!r.name) continue;
+      rosterByPerson.set(r.personId, { name: r.name, personId: r.personId, positions: uniq(r.positions) });
+    }
+    // Union with people scheduled in the window so nobody on a plan is missing.
+    for (const [personId, name] of namesFromPlans) {
+      if (!rosterByPerson.has(personId)) rosterByPerson.set(personId, { name, personId, positions: [] });
+      const rec = rosterByPerson.get(personId);
+      for (const pos of positionsFromPlans.get(personId) || []) {
+        if (!rec.positions.includes(pos)) rec.positions.push(pos);
+      }
+    }
+    const roster = [...rosterByPerson.values()].map((r) => ({
+      name: r.name,
+      personId: r.personId,
+      positions: uniq(r.positions),
+    }));
+    roster.sort((a, b) => a.name.localeCompare(b.name));
+    const positionsFound = uniq([
+      ...roster.flatMap((r) => r.positions),
+      ...planRecords.flatMap((p) => p.members.map((m) => m.position).filter((x) => x && !/shadow/i.test(x))),
+    ]).sort((a, b) => a.localeCompare(b));
+    console.log(`Roster: ${roster.length}; positions: ${positionsFound.join(', ') || '(none)'}`);
+
+    if (db) {
+      await db.upsert(
+        'service_types',
+        { id: serviceTypeId, roster, positions: positionsFound, last_synced_at: new Date().toISOString() },
+        'id'
+      );
+    }
+
+    // 5. Rules for this folder (seed Greer rules once, or an empty rules file).
+    let rulesRow = null;
+    if (db) {
+      const rows = await db.get(`rules?folder_id=eq.${encodeURIComponent(serviceTypeId)}&select=rules,version,updated_at`);
+      rulesRow = rows[0] || null;
+    }
+    if (!rulesRow) {
+      const rules = isGreerAdult(folder.name)
+        ? greerRulesForFolder(folder, positionsFound)
+        : emptyRules(folder, { positions: positionsFound });
+      rulesRow = { rules, version: 1, updated_at: null };
+      if (db) {
+        await db.upsert('rules', { folder_id: serviceTypeId, rules, updated_by: 'github-action' }, 'folder_id');
+        console.log(`Seeded ${isGreerAdult(folder.name) ? 'Greer' : 'empty'} rules (version 1).`);
+      }
+    }
+    const rules = rulesRow.rules;
+
+    // 6. Blockouts and other-service commitments for everyone with a rule or on the roster.
+    const extraRuleNames = Object.keys(rules.people || {});
+    const peopleNames = uniq([...roster.map((r) => r.name), ...extraRuleNames]);
+    const peopleData = {};
+    const schedRangeStart = windowStart;
+    const schedRangeEnd = nextBoundary;
+    for (const name of peopleNames) {
+      const personId = (roster.find((r) => r.name === name) || {}).personId || personIdByName.get(name.toLowerCase()) || '';
+      const rec = { personId, blockouts: [], commitments: [] };
+      peopleData[name] = rec;
+      if (!personId) continue;
+      try {
+        rec.blockouts = await pco.blockouts(personId);
+      } catch (err) {
+        console.warn(`  blockouts failed for ${name}: ${err.message}`);
+      }
+      try {
+        const schedules = await pco.schedules(personId);
+        for (const s of schedules) {
+          if (!s.planId) continue;
+          if (s.serviceTypeId === serviceTypeId) continue;
+          if (isDeclinedStatus(s.status)) continue;
+          if (/shadow/i.test(s.position)) continue;
+          if (!s.date || s.date < schedRangeStart || s.date > schedRangeEnd) continue;
+          const times = await getPlanTimes(s.serviceTypeId, s.planId);
+          rec.commitments.push({
+            date: s.date,
+            sortDate: s.sortDate,
+            status: statusWord(s.status),
+            serviceTypeId: s.serviceTypeId,
+            serviceTypeName: s.serviceTypeName,
+            teamName: s.teamName,
+            position: s.position,
+            planId: s.planId,
+            times,
+          });
+        }
+      } catch (err) {
+        console.warn(`  schedules failed for ${name}: ${err.message}`);
+      }
+    }
+
+    // 7. Build the proposal.
+    const proposal = buildProposal({
+      month,
+      folder: { id: serviceTypeId, name: folder.name },
+      plans: planRecords,
+      roster,
+      peopleData,
+      rules,
+      rulesVersion: rulesRow.version || null,
+      rulesUpdatedAt: rulesRow.updated_at || null,
+    });
+
+    const targetRowCount = (proposal.rows || []).length;
+    console.log(
+      targetRowCount
+        ? `Proposal: ${targetRowCount} rows, ${proposal.summary.critical} critical, ${proposal.summary.attention} attention, ${proposal.summary.notes} notes`
+        : `No plans in ${month} for this folder. A note was saved for the leader.`
+    );
+
+    if (db) {
+      await db.upsert(
+        'schedules',
+        {
+          folder_id: serviceTypeId,
+          month,
+          data: proposal,
+          generated_at: proposal.generatedAt,
+          generated_by: 'github-action',
+          manual_edits: null,
+        },
+        'folder_id,month'
+      );
+      console.log('Saved schedule to Supabase.');
+    } else {
+      fs.mkdirSync(outDir, { recursive: true });
+      const safe = String(folder.name || serviceTypeId).replace(/[^a-z0-9]+/gi, '-').toLowerCase();
+      fs.writeFileSync(path.join(outDir, `${safe}-${month}.json`), JSON.stringify({ folder, month, proposal }, null, 2));
+    }
+    results.push({ folder: folder.name, folderId: serviceTypeId, month, rows: targetRowCount, summary: proposal.summary });
+  }
+
+  console.log('\nDone.');
+  for (const r of results) {
+    console.log(`  ${r.folder} ${r.month}: ${r.rows} rows, ${r.summary.critical} critical / ${r.summary.attention} attention`);
+  }
+}
+
+main().catch((err) => {
+  console.error(err && err.stack ? err.stack : err);
+  process.exit(1);
+});
