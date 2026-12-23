@@ -30,7 +30,9 @@ scripts/                   GitHub Action (Node 20, no dependencies)
   scripts/sync.mjs         pull PCO into Supabase; build proposals only when asked
 sql/schema.sql             Supabase tables, row level security, history triggers, first allowlist row
 supabase/functions/run-schedule/  Edge Function: starts a build for the Run button and reports status
-.github/workflows/schedule.yml   monthly + manual Action
+supabase/functions/month-plans/   Edge Function: loads one folder's Planning Center plans for one month on page open
+supabase/functions/_shared/       shared code: plan mapping (sync + month-plans) and month-plans core
+.github/workflows/schedule.yml   monthly + manual Action (folder data, rules, past months)
 tests/                     engine, validator, Greer rule and Schedule tab tests (npm test)
 ```
 
@@ -44,10 +46,10 @@ tests/                     engine, validator, Greer rule and Schedule tab tests 
 | `rules` | Current rules file per folder (`folder_id` -> JSON), `version`, `updated_by`, `updated_at`. |
 | `rules_history` | Previous rules versions; a trigger keeps the last 10 per folder. |
 | `schedules` | Monthly proposal per folder (`folder_id`, `month`), `data` (JSON), optional `manual_edits` saved by editors. |
-| `schedule_plans` | That month's Planning Center plans per folder (`folder_id`, `month`, `plans` JSON), written by the Action so the Schedule tab can show Planning Center's current plan before a proposal exists and in the same box after. |
+| `schedule_plans` | That month's Planning Center plans per folder (`folder_id`, `month`, `plans` JSON, `synced_at`), written by the Action and by the `month-plans` Edge Function when the page opens a month. The Schedule tab shows Planning Center's current plan before a proposal exists and in the same box after. |
 | `schedule_history` | Previous proposals per folder and month; a trigger keeps the last 10 whenever a proposal is replaced (new build, restore or reset). |
 
-**Security.** Row level security is the gate. A signed-in user can read only their own allowlist row. Reading a folder's rules, history, schedules or roster requires an active allowlist row with that folder (or admin). Writing requires `role = 'editor'` with that folder (or admin), and the page only offers editing on the user's home folder. The GitHub Action uses the Supabase service role key (stored only as a GitHub Actions secret). The Planning Center secrets live only in GitHub Actions secrets. Nothing secret is in this repository.
+**Security.** Row level security is the gate. A signed-in user can read only their own allowlist row. Reading a folder's rules, history, schedules or roster requires an active allowlist row with that folder (or admin). Writing requires `role = 'editor'` with that folder (or admin), and the page only offers editing on the user's home folder. The GitHub Action uses the Supabase service role key (stored only as a GitHub Actions secret). The Planning Center secrets live only in GitHub Actions secrets and Supabase Edge Function secrets. Nothing secret is in this repository.
 
 ## Rules file per folder
 
@@ -103,6 +105,19 @@ Each run refreshes data: it lists service types and all Planning Center folders 
 
 A normal run writes **no proposal**. Workflow input `build` defaults to false, so a hand dispatch or the monthly run only refreshes data and `schedule_plans`; existing saved proposals are left alone. When `build` is true, the run also builds each target folder's proposal with its rules and upserts `schedules` (the trigger snapshots the replaced proposal into `schedule_history`, and the manual-edits confirmation still applies). Local runs build only with `--build` or `BUILD=true`.
 
+The workflow is now mainly for folder data (folders, roster, positions, `pco_people`), rules and past months. Normal page views fetch the month's plans live, so a leader does not need to run the workflow to see a month.
+
+### Live plans on page open: `month-plans` Edge Function
+
+When a signed-in leader opens the Schedule tab for a folder and month, the page reads `schedule_plans`. If there is no row for that folder and month, or `synced_at` is older than 10 minutes, the page calls the `month-plans` Edge Function (once per folder and month; a small in-memory guard stops double calls). The box shows "Loading plans from Planning Center..." while it runs, then renders the result.
+
+- The function checks the caller's Supabase sign-in token, reads the allowlist with the service role key, and allows any active user who can see that folder (read access is enough; editor is not required).
+- It reads that service type's plans for the month from Planning Center read-only, with team members, positions, names and plan times. The plan mapping is shared with `scripts/sync.mjs` (`supabase/functions/_shared/plan-mapping.js`), so rows match what sync writes. Declined people and shadow positions are left out. The PCO access token is cached in function memory for the instance lifetime.
+- It upserts `schedule_plans` for `(folder_id, month)` with `synced_at = now`. An empty month is saved as an empty array, so the page can say there are no plans yet without fetching on every open.
+- It returns the plans to the page. It never returns secrets, never builds a proposal and never starts the workflow.
+- If the function is not deployed (404) or the network call fails, the page falls back silently to the saved `schedule_plans` row and shows the existing "This month has not been refreshed from Planning Center recently." hint when there is no row. If the call fails for another reason, the page keeps the saved plans and shows "Could not load the latest plans from Planning Center."
+- Proposals still come only from **Run**. No proposal is ever created on page load.
+
 The **Run** button in the Schedule tab calls the `run-schedule` Edge Function. The function verifies the signed-in user, checks the allowlist with the service role key, checks the same editor rule as the app, and starts `.github/workflows/schedule.yml` with `build: true` through a fine-grained GitHub token held only in function secrets. It returns a run id and reports queued/running/finished plus the conclusion. The page never holds a GitHub token and shows only plain messages. It never creates a proposal on page load. If the function is not deployed, the page says building from the page is not set up yet and asks the admin to check setup.
 
 Local dry run (no Supabase writes):
@@ -124,6 +139,7 @@ npm test
 - **Schedule tab.** The month picker lives in this tab (the header keeps Folder and Sign out). The selected folder and month has ONE schedule box with one shared table (one column per plan, midweek or Saturday plans are normal rows, several service times on one row):
   - When a proposal exists, the box is titled **Proposed Schedule** and has a two-part switch above the table, **Proposed** / **In Planning Center** (default Proposed). Proposed has per-slot dropdowns that re-check live, Save changes stored as `manual_edits`, Reset to proposal and copy table. In Planning Center shows the same table read-only with what Planning Center has now; declined and shadow entries are hidden and confirmed/unconfirmed is shown.
   - When no proposal exists yet (for example after a normal refresh), the same box is titled **In Planning Center** with the note "Existing plan in Planning Center" and shows the current Planning Center assignments in the same table. The page never creates a proposal by itself. When the month has no plans, the same box says "No plans in Planning Center for this month yet. Create them in Planning Center first, then run the schedule."
+  - On open, folder change or month change, the page fetches the month's Planning Center plans through `month-plans` when `schedule_plans` has no row or its `synced_at` is older than 10 minutes. While loading it shows "Loading plans from Planning Center...". A failed call keeps the saved plans and shows "Could not load the latest plans from Planning Center." A missing function falls back silently.
   - When the month has never been refreshed from Planning Center (`schedule_plans` has no row for it), the box shows a small hint: "This month has not been refreshed from Planning Center recently."
   - The box is followed by workload summary, violations/exceptions and final recommendation (when a proposal exists). Editors also get a **Run** button that builds or rebuilds the proposal from the page (through the `run-schedule` Edge Function), shows a "Building…" state, then reloads the month. Run asks for confirmation when the month has saved manual edits. **Previous versions** lists the last 10 replaced proposals and lets editors restore one.
   - Above the table there is a **Show AV positions** checkbox: off by default when the folder ignores AV, on otherwise. It only shows or hides AV rows in the table (AV rows in the proposed table come from Planning Center and are read-only); it never changes the folder setting or the build. When AV is hidden it says "AV positions hidden for this folder."

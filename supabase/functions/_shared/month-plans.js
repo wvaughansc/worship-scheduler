@@ -1,0 +1,347 @@
+// month-plans Edge Function core (plain JS so Node tests can run it with a
+// mocked fetch). The caller's sign-in token is checked, the allowlist is read
+// with the service role key, the month's Planning Center plans are read
+// read-only, saved to schedule_plans, and returned to the page.
+//
+// Secrets: PCO_CLIENT_ID, PCO_CLIENT_SECRET, SUPABASE_URL,
+// SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY. No secret is ever returned.
+
+import { buildPlanRecord, plansForMonthRecords, localDate, collapse } from './plan-mapping.js';
+
+const corsHeaders = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
+  'Access-Control-Allow-Methods': 'POST, OPTIONS',
+};
+
+const FAILED = 'Could not load the latest plans from Planning Center.';
+const NOT_SETUP = 'Loading plans from Planning Center is not set up yet. Ask your admin to check setup.';
+
+function json(body, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+  });
+}
+
+function fail(code, message, status = 200) {
+  return json({ ok: false, code, message }, status);
+}
+
+// Read access is enough: active allowlist row, admin or folder in the list.
+export function canViewFolder(allow, folderId) {
+  if (!allow || !allow.active) return false;
+  if (allow.is_admin) return true;
+  const ids = Array.isArray(allow.folders) ? allow.folders : [];
+  return ids.includes(folderId);
+}
+
+function base64(text) {
+  if (typeof btoa === 'function') return btoa(text);
+  return Buffer.from(text, 'utf8').toString('base64');
+}
+
+// PCO access token cache, kept for the lifetime of the function instance.
+const tokenCache = new Map();
+
+export function resetPcoTokenCache() {
+  tokenCache.clear();
+}
+
+function pcoBase(env) {
+  return String(env.PCO_API_BASE || 'https://api.planningcenteronline.com/services/v2').replace(/\/+$/, '');
+}
+
+function pcoTokenUrl(env) {
+  if (env.PCO_TOKEN_URL) return String(env.PCO_TOKEN_URL);
+  return pcoBase(env).replace(/\/services\/v2$/i, '') + '/oauth/token';
+}
+
+// OAuth client credentials flow with the PCO id and secret. The token is
+// cached in function memory. If the token endpoint does not accept the
+// credentials, fall back to Basic auth with the same id and secret (the same
+// header scripts/pco.mjs sends).
+async function pcoAuthHeaders(env, fetchImpl, nowMs) {
+  const id = String(env.PCO_CLIENT_ID || '').trim();
+  const secret = String(env.PCO_CLIENT_SECRET || '').trim();
+  const url = pcoTokenUrl(env);
+  const cacheKey = `${url}|${id}`;
+  const cached = tokenCache.get(cacheKey);
+  if (cached && cached.expiresAt > nowMs + 60000) {
+    return { Authorization: `Bearer ${cached.token}` };
+  }
+  try {
+    const res = await fetchImpl(url, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Basic ' + base64(`${id}:${secret}`),
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Accept: 'application/json',
+      },
+      body: 'grant_type=client_credentials',
+    });
+    if (res.ok) {
+      const data = await res.json();
+      const token = data && data.access_token;
+      if (token) {
+        const expiresIn = Number(data.expires_in) || 3600;
+        tokenCache.set(cacheKey, { token, expiresAt: nowMs + expiresIn * 1000 });
+        return { Authorization: `Bearer ${token}` };
+      }
+    }
+  } catch (e) {
+    // fall through to Basic auth
+  }
+  return { Authorization: 'Basic ' + base64(`${id}:${secret}`) };
+}
+
+function pad2(n) {
+  return String(n).padStart(2, '0');
+}
+
+function parseMonth(month) {
+  const m = /^(\d{4})-(\d{2})$/.exec(String(month || '').trim());
+  if (!m) throw new Error('bad month');
+  const mm = Number(m[2]);
+  if (mm < 1 || mm > 12) throw new Error('bad month');
+  return { year: Number(m[1]), month: mm };
+}
+
+function monthEnd(month) {
+  const { year, month: mm } = parseMonth(month);
+  const last = new Date(Date.UTC(year, mm, 0)).getUTCDate();
+  return `${month}-${pad2(last)}`;
+}
+
+function prevMonth(month) {
+  const { year, month: mm } = parseMonth(month);
+  const d = new Date(Date.UTC(year, mm - 2, 1));
+  return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}`;
+}
+
+function makePco({ env, fetchImpl, now }) {
+  let authPromise = null;
+  const authHeaders = () => {
+    if (!authPromise) authPromise = pcoAuthHeaders(env, fetchImpl, now());
+    return authPromise;
+  };
+
+  async function get(path) {
+    const headers = { ...(await authHeaders()), Accept: 'application/json', 'User-Agent': 'worship-scheduler' };
+    const res = await fetchImpl(pcoBase(env) + path, { headers });
+    if (!res.ok) {
+      const err = new Error(`PCO request failed (${res.status})`);
+      err.status = res.status;
+      throw err;
+    }
+    return res.json();
+  }
+
+  async function getAll(path, options = {}) {
+    const perPage = 100;
+    const out = [];
+    for (let offset = 0; offset < 5000; offset += perPage) {
+      const sep = path.includes('?') ? '&' : '?';
+      const body = await get(`${path}${sep}per_page=${perPage}&offset=${offset}`);
+      const rows = body.data || [];
+      out.push(...rows);
+      let stop = rows.length < perPage;
+      if (options.map) {
+        for (const row of rows) {
+          options.map(row);
+          if (options.stop && options.stop()) {
+            stop = true;
+            break;
+          }
+        }
+      }
+      if (stop) break;
+    }
+    return out;
+  }
+
+  async function allPeople() {
+    const rows = await getAll('/people');
+    return rows
+      .map((p) => ({
+        id: String(p.id),
+        fullName: collapse(p.attributes && p.attributes.full_name),
+      }))
+      .filter((p) => p.fullName);
+  }
+
+  async function plansWindow(serviceTypeId, afterISO, stopDate) {
+    const out = [];
+    const path = `/service_types/${encodeURIComponent(serviceTypeId)}/plans?filter=after&after=${encodeURIComponent(afterISO)}&order=sort_date`;
+    await getAll(path, {
+      map: (p) => {
+        const a = p.attributes || {};
+        out.push({
+          id: String(p.id),
+          date: localDate(a.sort_date),
+          sortDate: a.sort_date || '',
+          title: a.title || '',
+        });
+      },
+      stop: () => {
+        const last = out[out.length - 1];
+        return !!last && last.date > stopDate;
+      },
+    });
+    return out.filter((p) => p.date && p.date <= stopDate).sort((a, b) => a.date.localeCompare(b.date));
+  }
+
+  async function planTimes(serviceTypeId, planId) {
+    const paths = [
+      `/plans/${encodeURIComponent(planId)}/plan_times`,
+      `/service_types/${encodeURIComponent(serviceTypeId)}/plans/${encodeURIComponent(planId)}/plan_times`,
+    ];
+    for (const path of paths) {
+      try {
+        const rows = await getAll(path);
+        return rows
+          .map((t) => t.attributes || t)
+          .filter((a) => a.starts_at)
+          .sort((a, b) => Date.parse(a.starts_at) - Date.parse(b.starts_at))
+          .map((a) => ({
+            startsAt: new Date(a.starts_at).toISOString(),
+            endsAt: a.ends_at ? new Date(a.ends_at).toISOString() : null,
+            timeType: a.time_type || 'service',
+            name: a.name || '',
+          }));
+      } catch (e) {
+        // try the next path
+      }
+    }
+    return [];
+  }
+
+  async function teamMembers(serviceTypeId, planId) {
+    const paths = [
+      `/service_types/${encodeURIComponent(serviceTypeId)}/plans/${encodeURIComponent(planId)}/team_members`,
+      `/plans/${encodeURIComponent(planId)}/team_members`,
+    ];
+    for (const path of paths) {
+      try {
+        return await getAll(path);
+      } catch (e) {
+        // try the next path
+      }
+    }
+    return [];
+  }
+
+  return { allPeople, plansWindow, planTimes, teamMembers };
+}
+
+export async function handleMonthPlans(req, deps = {}) {
+  const fetchImpl = deps.fetchImpl || fetch;
+  const env = deps.env || {};
+  const now = typeof deps.now === 'function' ? deps.now : () => Date.now();
+
+  if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders });
+  if (req.method !== 'POST') return fail('failed', FAILED);
+
+  const supabaseUrl = String(env.SUPABASE_URL || '').replace(/\/+$/, '');
+  const anonKey = env.SUPABASE_ANON_KEY || '';
+  const serviceKey = env.SUPABASE_SERVICE_ROLE_KEY || '';
+
+  const auth = req.headers.get('Authorization') || '';
+  const token = auth.replace(/^Bearer\s+/i, '').trim();
+  if (!token) return fail('unauthorized', 'Please sign in again.', 401);
+
+  // 1. Verify the caller's sign-in token.
+  let user = null;
+  try {
+    const userRes = await fetchImpl(`${supabaseUrl}/auth/v1/user`, {
+      headers: { apikey: anonKey, Authorization: `Bearer ${token}` },
+    });
+    if (userRes.ok) user = await userRes.json();
+  } catch (e) {
+    user = null;
+  }
+  const email = String((user && user.email) || '').toLowerCase();
+  if (!email) return fail('unauthorized', 'Please sign in again.', 401);
+
+  const adminHeaders = {
+    apikey: serviceKey,
+    Authorization: `Bearer ${serviceKey}`,
+    'Content-Type': 'application/json',
+  };
+
+  // 2. Check the allowlist (service role, server side only).
+  let allow = null;
+  try {
+    const alRes = await fetchImpl(
+      `${supabaseUrl}/rest/v1/allowlist?email=eq.${encodeURIComponent(email)}&active=eq.true&select=*`,
+      { headers: adminHeaders }
+    );
+    const rows = alRes.ok ? await alRes.json() : [];
+    allow = Array.isArray(rows) ? rows[0] : null;
+  } catch (e) {
+    allow = null;
+  }
+  if (!allow || !allow.active) return fail('forbidden', 'You do not have access to this folder.', 403);
+
+  let body = {};
+  try {
+    body = await req.json();
+  } catch (e) {
+    body = {};
+  }
+  const folderId = String(body.folderId || '').trim();
+  const month = String(body.month || '').trim();
+  if (!folderId || !/^\d{4}-\d{2}$/.test(month)) return fail('failed', FAILED);
+  if (!canViewFolder(allow, folderId)) return fail('forbidden', 'You do not have access to this folder.', 403);
+
+  if (!String(env.PCO_CLIENT_ID || '').trim() || !String(env.PCO_CLIENT_SECRET || '').trim()) {
+    return fail('not_set_up', NOT_SETUP);
+  }
+
+  try {
+    const pco = makePco({ env, fetchImpl, now });
+    const allPeople = await pco.allPeople();
+    const personNameById = new Map(allPeople.map((p) => [p.id, p.fullName]));
+
+    // Same window as sync.mjs: start at the previous month, stop at month end,
+    // then keep only the target month.
+    const afterISO = `${prevMonth(month)}-01T00:00:00Z`;
+    const stop = monthEnd(month);
+    const plans = await pco.plansWindow(folderId, afterISO, stop);
+
+    const records = [];
+    for (const plan of plans) {
+      const times = await pco.planTimes(folderId, plan.id);
+      let rows = [];
+      try {
+        rows = await pco.teamMembers(folderId, plan.id);
+      } catch (e) {
+        rows = [];
+      }
+      const built = buildPlanRecord({
+        id: plan.id,
+        date: plan.date,
+        title: plan.title,
+        times,
+        memberRows: rows,
+        personNameById,
+        skipDeclinedShadow: true,
+      });
+      records.push(built.record);
+    }
+    const monthPlans = plansForMonthRecords(records, month);
+    const syncedAt = new Date(now()).toISOString();
+
+    // Upsert even when empty, so the page can say "no plans" without refetching.
+    const upRes = await fetchImpl(`${supabaseUrl}/rest/v1/schedule_plans?on_conflict=folder_id,month`, {
+      method: 'POST',
+      headers: { ...adminHeaders, Prefer: 'resolution=merge-duplicates,return=minimal' },
+      body: JSON.stringify([{ folder_id: folderId, month, plans: monthPlans, synced_at: syncedAt }]),
+    });
+    if (!upRes.ok) return fail('failed', FAILED);
+
+    return json({ ok: true, plans: monthPlans, synced_at: syncedAt });
+  } catch (e) {
+    return fail('failed', FAILED);
+  }
+}

@@ -397,6 +397,11 @@ grant usage on schema public to authenticated;
 grant select, insert, update, delete on public.service_types, public.allowlist, public.pco_people, public.rules, public.rules_history, public.schedules, public.schedule_plans, public.schedule_history to authenticated;
 grant usage, select on all sequences in schema public to authenticated;
 
+-- The service role reads the allowlist and upserts schedule_plans from Edge Functions.
+grant usage on schema public to service_role;
+grant select on public.allowlist to service_role;
+grant select, insert, update, delete on public.schedule_plans to service_role;
+
 -- ---------- First allowlist entry ----------
 -- Will Vaughan is the owner. Change this email if his Planning Center / Google
 -- sign-in email is different, then add other leaders from the app (Access tab).

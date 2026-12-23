@@ -15,6 +15,45 @@ export const RUN_FORBIDDEN_MESSAGE = 'Only an editor for this folder can build t
 export const PCO_NOTE = 'Existing plan in Planning Center';
 export const AV_HIDDEN_NOTE = 'AV positions hidden for this folder.';
 export const NOT_REFRESHED_NOTE = 'This month has not been refreshed from Planning Center recently.';
+export const LOADING_PLANS_MESSAGE = 'Loading plans from Planning Center...';
+export const PLANS_FETCH_FAILED_MESSAGE = 'Could not load the latest plans from Planning Center.';
+export const PLAN_STALE_MS = 10 * 60 * 1000;
+
+// True when the page should ask month-plans for fresh Planning Center plans:
+// no schedule_plans row for the folder and month, or its synced_at is older
+// than 10 minutes.
+export function needsPlanRefresh(planMonth, now = Date.now(), staleMs = PLAN_STALE_MS) {
+  if (!planMonth) return true;
+  const syncedAt = Date.parse(planMonth.synced_at || '');
+  if (!Number.isFinite(syncedAt)) return true;
+  return now - syncedAt > staleMs;
+}
+
+// What the page does with the month-plans function response.
+// - ok with plans: use the fresh plans (saved or empty) and their synced_at.
+// - function missing or unreachable (not_deployed): silent fallback to the
+//   saved schedule_plans row, no error note.
+// - other failure: keep saved plans and show a plain note.
+export function planRefreshResult(resp, ctx = {}) {
+  if (!resp || resp.not_deployed) {
+    return { updated: false, error: false, silent: true, planMonth: null };
+  }
+  if (resp.ok && Array.isArray(resp.plans)) {
+    const syncedAt = resp.synced_at || new Date(ctx.now == null ? Date.now() : ctx.now).toISOString();
+    return {
+      updated: true,
+      error: false,
+      silent: false,
+      planMonth: {
+        folder_id: String(ctx.folderId || ''),
+        month: String(ctx.month || ''),
+        plans: resp.plans,
+        synced_at: syncedAt,
+      },
+    };
+  }
+  return { updated: false, error: true, silent: false, planMonth: null };
+}
 
 function cleanStatus(raw) {
   const s = String(raw || '').trim().toLowerCase();

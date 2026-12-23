@@ -16,6 +16,13 @@ import path from 'path';
 import { PcoClient } from './pco.mjs';
 import { syncBuildMode } from './sync-mode.mjs';
 import { buildProposal } from '../engine/engine.js';
+import {
+  buildPlanRecord,
+  plansForMonthRecords,
+  statusWord,
+  isDeclinedStatus,
+  collapse,
+} from '../supabase/functions/_shared/plan-mapping.js';
 import { computeFolderAssignments } from '../engine/folders.js';
 import { buildFolderTree } from '../engine/campus.js';
 import { avIgnoreSeed } from '../engine/av.js';
@@ -36,27 +43,10 @@ function argValue(flag, fallback = '') {
   return i !== -1 && process.argv[i + 1] ? process.argv[i + 1] : fallback;
 }
 
-function statusWord(raw) {
-  const s = String(raw || '').trim().toUpperCase();
-  if (s === 'C' || s.startsWith('CONFIRM')) return 'confirmed';
-  if (s === 'U' || s.startsWith('UNCONFIRM') || s.startsWith('PEND')) return 'unconfirmed';
-  if (s === 'D' || s.startsWith('DECLIN')) return 'declined';
-  return '';
-}
-
-function isDeclinedStatus(raw) {
-  const s = String(raw || '').trim().toUpperCase();
-  return s === 'D' || s.startsWith('DECLIN');
-}
-
 function uniq(list) {
   const out = [];
   for (const x of list) if (x && !out.includes(x)) out.push(x);
   return out;
-}
-
-function collapse(text) {
-  return String(text == null ? '' : text).replace(/\s+/g, ' ').trim();
 }
 
 // ---------- Supabase (service role, server side only) ----------
@@ -272,7 +262,6 @@ async function main() {
 
     const planRecords = [];
     const positionsFromPlans = new Map(); // personId -> [positions]
-    const namesFromPlans = new Map(); // personId -> name
     for (const plan of plans) {
       const times = await getPlanTimes(serviceTypeId, plan.id);
       let rows = [];
@@ -281,33 +270,20 @@ async function main() {
       } catch (err) {
         console.warn(`  team members failed for plan ${plan.id}: ${err.message}`);
       }
-      const members = [];
-      for (const m of rows) {
-        const a = m.attributes || {};
-        const rel = (m.relationships && m.relationships.person && m.relationships.person.data) || null;
-        const personId = rel ? String(rel.id) : a.person_id ? String(a.person_id) : '';
-        const name = (personId && personNameById.get(personId)) || String(a.name || '').replace(/\s+/g, ' ').trim();
-        if (!name) continue;
-        const position = String(a.team_position_name || '').replace(/\s+/g, ' ').trim();
-        const teamName = String(a.team_name || '').replace(/\s+/g, ' ').trim();
-        if (personId) {
-          namesFromPlans.set(personId, name);
-          if (position && !/shadow/i.test(position)) {
-            if (!positionsFromPlans.has(personId)) positionsFromPlans.set(personId, []);
-            positionsFromPlans.get(personId).push(position);
-          }
-        }
-        members.push({
-          name,
-          pcoName: a.name || name,
-          personId,
-          position,
-          teamName,
-          status: statusWord(a.status),
-          statusRaw: a.status || '',
-        });
+      // Same mapping as the month-plans Edge Function (shared module).
+      const built = buildPlanRecord({
+        id: plan.id,
+        date: plan.date,
+        title: plan.title,
+        times,
+        memberRows: rows,
+        personNameById,
+      });
+      for (const [personId, positions] of built.positionsByPerson) {
+        if (!positionsFromPlans.has(personId)) positionsFromPlans.set(personId, []);
+        for (const pos of positions) positionsFromPlans.get(personId).push(pos);
       }
-      planRecords.push({ id: plan.id, date: plan.date, title: plan.title, times, members });
+      planRecords.push(built.record);
     }
 
     // 4. Roster = everyone on the folder's teams in Planning Center only.
@@ -326,10 +302,10 @@ async function main() {
     }
     // Plan history adds positions for team members when the token cannot read
     // position assignments. It never adds people who are not on the team.
-    for (const [personId] of namesFromPlans) {
+    for (const [personId, positions] of positionsFromPlans) {
       const rec = rosterByPerson.get(personId);
       if (!rec) continue;
-      for (const pos of positionsFromPlans.get(personId) || []) {
+      for (const pos of positions) {
         if (!rec.positions.includes(pos)) rec.positions.push(pos);
       }
     }
@@ -385,7 +361,7 @@ async function main() {
     // Save this month's plans (read-only display in the app). Done even when the
     // month has no plans, so the app can say so plainly.
     if (db) {
-      const monthPlans = planRecords.filter((p) => String(p.date || '').startsWith(month));
+      const monthPlans = plansForMonthRecords(planRecords, month);
       await db.upsert(
         'schedule_plans',
         { folder_id: serviceTypeId, month, plans: monthPlans, synced_at: new Date().toISOString() },

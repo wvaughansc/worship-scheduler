@@ -103,6 +103,32 @@ The **Run** button in the Schedule tab needs one Supabase Edge Function. The pag
 
 To rotate the token later, make a new fine-grained token and run `supabase secrets set GITHUB_TOKEN=... GITHUB_REPO=wvaughansc/worship-scheduler --project-ref <project-ref>` again. No page change is needed.
 
+## 5c. Live plans on page open (one time): the `month-plans` Edge Function
+
+The Schedule tab loads a month's Planning Center plans live through a second Edge Function, `month-plans`. Without it the page still works: it shows the saved `schedule_plans` row, or the "not refreshed" hint when the month has never been synced. The workflow is now only for folder data (folders, roster, positions, people), rules and past months.
+
+1. Deploy the function. In a terminal on your computer (Supabase CLI installed and signed in):
+   ```bash
+   cd <this repo folder>
+   supabase functions deploy month-plans --project-ref <project-ref>
+   ```
+   (Or in the Supabase dashboard: **Edge Functions -> Deploy a new function** and upload the folder `supabase/functions/month-plans` together with `supabase/functions/_shared`.)
+2. Set the Planning Center secrets on the function. Use the same values as the GitHub Actions secrets `PCO_CLIENT_ID` and `PCO_CLIENT_SECRET` (from `wvaughansc/notion-sync`):
+   ```bash
+   supabase secrets set PCO_CLIENT_ID=<same value> PCO_CLIENT_SECRET=<same value> --project-ref <project-ref>
+   ```
+   | Secret name | Value |
+   | --- | --- |
+   | `PCO_CLIENT_ID` | Same value as the GitHub Actions secret `PCO_CLIENT_ID`. |
+   | `PCO_CLIENT_SECRET` | Same value as the GitHub Actions secret `PCO_CLIENT_SECRET`. |
+   | `SUPABASE_URL` | Provided by Supabase automatically. |
+   | `SUPABASE_ANON_KEY` | Provided by Supabase automatically. |
+   | `SUPABASE_SERVICE_ROLE_KEY` | Provided by Supabase automatically. Server-side only. |
+3. SQL: no new table or column is needed. `schedule_plans` already has `folder_id`, `month`, `plans` and `synced_at`, with primary key `(folder_id, month)`. Re-run `sql/schema.sql` once (it is safe to run more than once) so the service role grant on `schedule_plans` and `allowlist` is in place. If the function reports it cannot save plans, run `sql/fix_service_role_grants.sql` too.
+4. Test: sign in as any active leader (viewer is enough), open the Schedule tab, and pick a month that was never synced (for example December 2026). The box shows "Loading plans from Planning Center..." and then that month's plans. Reload the page: it should not refetch for 10 minutes.
+
+To rotate the Planning Center secret later, run `supabase secrets set PCO_CLIENT_ID=... PCO_CLIENT_SECRET=... --project-ref <project-ref>` again and update the GitHub Actions secret too. No page change is needed.
+
 ## 6. Turn on GitHub Pages
 
 1. Repo `wvaughansc/worship-scheduler` -> **Settings -> Pages**.
@@ -138,10 +164,11 @@ To rotate the token later, make a new fine-grained token and run `supabase secre
    - Each service type also has an **Ignore AV** checkbox (Audio, Video, Lights, Media, Stream). It is on for Greer 9am & 11am Service after the SQL is run. Turn it on for any folder where another team schedules AV; leave it off for folders that schedule AV themselves.
    - Add each worship leader's email: role Editor or Viewer, tick the folder nodes or individual service types they can see (a folder checkbox ticks or clears every service type under it, including subfolders; a partial mark shows when only some are ticked), choose their home folder, press **Save** on their row. Editors can change rules and save schedule edits only in their home folder; other folders open read-only. Viewers are read-only everywhere.
 3. Open the **Rules** tab for a folder to review or change rules, or click **Start with AI** to copy the prompt plus the current rules file. Paste the AI's JSON answer into **Import rules -> Check file -> Confirm and save**.
-4. Run the Action again with the new folder enabled (leave `build` off) to refresh its Planning Center data and plans. The app then shows the month "In Planning Center". To get a proposal, press **Run** in the Schedule tab for that folder and month, or run the workflow by hand with `build` on. The `run-schedule` Edge Function changed in this update (it now passes `build: true`), so redeploy it once with `supabase functions deploy run-schedule --project-ref <project-ref>`.
+4. Run the Action again with the new folder enabled (leave `build` off) to refresh its Planning Center data, roster and rules. The Schedule tab then loads the month's plans live from Planning Center when you open it (through the `month-plans` function from step 5c), so you can look at any month without running the workflow first. To get a proposal, press **Run** in the Schedule tab for that folder and month, or run the workflow by hand with `build` on. Deploy `month-plans` once (step 5c); if you have not already done so, redeploy `run-schedule` once with `supabase functions deploy run-schedule --project-ref <project-ref>`.
 
 ## Notes
 
 - The scheduled run on the 20th refreshes next month's Planning Center data and plans for every enabled folder. It does not build proposals; a leader presses **Run** when they want one.
+- Normal page views fetch the month's plans live through `month-plans` (cached up to 10 minutes in `schedule_plans`). The workflow is still needed for folder data, rules and past months.
 - The Action never writes to Planning Center. The page never writes to Planning Center.
 - To rotate the Supabase service role key, update the `SUPABASE_SERVICE_ROLE_KEY` secret and the anon key in `js/config.js` if you also rotate the anon key.

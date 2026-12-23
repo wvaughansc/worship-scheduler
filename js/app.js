@@ -40,6 +40,10 @@ import {
   NO_PLANS_MESSAGE,
   RUN_FAILED_MESSAGE,
   RUN_FORBIDDEN_MESSAGE,
+  LOADING_PLANS_MESSAGE,
+  PLANS_FETCH_FAILED_MESSAGE,
+  needsPlanRefresh,
+  planRefreshResult,
   AV_HIDDEN_NOTE,
   plansForMonth,
   plansFromProposal,
@@ -79,6 +83,9 @@ const state = {
   access: null,
   pcoPeople: null,
   planMonth: null,
+  planFetchKey: '',
+  planLoadingKey: '',
+  planErrorKey: '',
   scheduleHistory: [],
   run: null,
   runToken: 0,
@@ -266,6 +273,15 @@ async function loadSchedule() {
   const planMonth = planRows && planRows[0] ? planRows[0] : null;
   state.planMonth = planMonth;
   state.scheduleHistory = historyRows || [];
+  // Fetch live Planning Center plans when the month is missing or stale.
+  // One in-memory guard per folder and month; never builds a proposal.
+  const planKey = `${folder.id}|${month}`;
+  if (needsPlanRefresh(planMonth, Date.now()) && state.planFetchKey !== planKey) {
+    state.planFetchKey = planKey;
+    state.planLoadingKey = planKey;
+    state.planErrorKey = '';
+    setTimeout(() => { fetchMonthPlans(folder, month, planKey); }, 0);
+  }
   const runKey = `${folder.id}|${month}`;
   if (state.run && state.run.key !== runKey && state.run.phase === 'building') state.runToken = (state.runToken || 0) + 1;
   if (!row) {
@@ -287,6 +303,55 @@ function candidateNamesFor(ctx, pos, current) {
   if (current && !names.includes(current)) names.push(current);
   names.sort((a, b) => a.localeCompare(b));
   return names;
+}
+
+async function callMonthPlans(payload) {
+  try {
+    await state.api.ensureSession();
+  } catch (e) {}
+  const token = (state.api.session && state.api.session.access_token) || '';
+  let res;
+  try {
+    res = await fetch(`${CONFIG.SUPABASE_URL}/functions/v1/month-plans`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        apikey: CONFIG.SUPABASE_ANON_KEY,
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(payload),
+    });
+  } catch (e) {
+    return { ok: false, not_deployed: true };
+  }
+  if (res.status === 404) return { ok: false, not_deployed: true };
+  let data = null;
+  try {
+    data = await res.json();
+  } catch (e) {
+    data = null;
+  }
+  if (!data || typeof data !== 'object') return { ok: false };
+  return data;
+}
+
+// Load the month's plans from Planning Center through the month-plans Edge
+// Function. Updates the box in place; never creates or changes a proposal.
+async function fetchMonthPlans(folder, month, key) {
+  const resp = await callMonthPlans({ folderId: folder.id, month });
+  if (state.planFetchKey === key) state.planFetchKey = '';
+  if (state.planLoadingKey === key) state.planLoadingKey = '';
+  if (!state.folder || state.folder.id !== folder.id || state.month !== month) return;
+  const result = planRefreshResult(resp, { folderId: folder.id, month });
+  if (result.updated) {
+    state.planMonth = result.planMonth;
+    if (state.sched) state.sched.planMonth = result.planMonth;
+    state.planErrorKey = '';
+  } else if (result.error) {
+    state.planErrorKey = key;
+  }
+  // Missing function or network: keep whatever is saved and show no note.
+  if (!(state.sched && state.sched.dirty)) renderSchedule();
 }
 
 function hasProposalFor(s) {
@@ -496,6 +561,9 @@ function scheduleCardHtml(s) {
   const editable = canEdit();
   let html = `<section class="card">
       <h2>${esc(box.title)}</h2>`;
+  const planKey = `${folder.id}|${month}`;
+  if (state.planLoadingKey === planKey) html += `<p class="hint loading-plans" style="margin:0 0 8px">${esc(LOADING_PLANS_MESSAGE)}</p>`;
+  if (state.planErrorKey === planKey) html += `<p class="hint plan-error" style="margin:0 0 8px">${esc(PLANS_FETCH_FAILED_MESSAGE)}</p>`;
   if (box.refreshNote) html += `<p class="hint refresh-note" style="margin:0 0 8px">${esc(box.refreshNote)}</p>`;
   if (hasProposal) {
     html += `<p class="hint" style="margin:0 0 8px">Proposal built ${esc(generated)}${s.rulesRow ? ` · rules version ${s.rulesRow.version}` : ''}. Planning Center entries for this month are kept and open slots are filled around them. Nothing is ever written to Planning Center.</p>
