@@ -1,0 +1,23 @@
+name: Assemble change
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  assemble:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply patch
+        run: |
+          set -e
+          cat .upload/c6_0 .upload/c6_1 .upload/c6_2 .upload/c6_3 | gunzip > /tmp/change.patch
+          echo "d43a5886aa93481120532b3e01a99fa03c0970d0fe3412541435b490b924096e  /tmp/change.patch" | sha256sum -c -
+          git apply --whitespace=nowarn /tmp/change.patch
+          git rm -r .upload
+          rm -f .github/workflows/_assemble_change.yml
+          git config user.name "wvaughansc"
+          git config user.email "will102.mail@gmail.com"
+          git add -A
+          git commit -m "Round 5: one schedule box and per-folder AV filter"
+          for i in 1 2 3 4 5; do git push && break || sleep 3; done
