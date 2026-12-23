@@ -1,0 +1,30 @@
+name: Assemble change
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  assemble:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Apply patch
+        run: |
+          set -e
+          cat .upload/c4_1 .upload/c4_2 .upload/c4_3 .upload/c4_4 | gunzip > /tmp/change.patch
+          echo "58c91b810dcd36a459c4cd6b059a01c54f242e7716a60792bb7730db779e5aab  /tmp/change.patch" | sha256sum -c -
+          git apply --whitespace=nowarn /tmp/change.patch
+          git rm -r .upload
+          rm -f .github/workflows/_assemble_change.yml
+      - name: Commit and push
+        run: |
+          git config user.name "wvaughansc"
+          git config user.email "will102.mail@gmail.com"
+          git add -A
+          git commit -m "Round 3: Schedule tab month picker, In Planning Center rows, Run button and plain copy"
+          for i in 1 2 3 4 5; do
+            if git push origin HEAD:main; then exit 0; fi
+            git pull --rebase origin main
+          done
+          exit 1
