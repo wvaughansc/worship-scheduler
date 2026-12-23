@@ -76,9 +76,35 @@ export class PcoClient {
     return out;
   }
 
+  async rawServiceTypes() {
+    return this.getAll('/service_types');
+  }
+
   async serviceTypes() {
-    const rows = await this.getAll('/service_types');
-    return rows.map((r) => ({ id: String(r.id), name: (r.attributes && r.attributes.name) || '' }));
+    const rows = await this.rawServiceTypes();
+    return rows.map((r) => ({
+      id: String(r.id),
+      name: (r.attributes && r.attributes.name) || '',
+      folderId: (r.relationships && r.relationships.parent && r.relationships.parent.data && String(r.relationships.parent.data.id)) || '',
+    }));
+  }
+
+  // All Planning Center service type folders (including campus folders).
+  async folders() {
+    return this.getAll('/folders');
+  }
+
+  async campuses() {
+    try {
+      return await this.getAll('/campuses');
+    } catch (err) {
+      return [];
+    }
+  }
+
+  async folderServiceTypeIds(folderId) {
+    const rows = await this.getAll(`/folders/${folderId}/service_types`);
+    return rows.map((r) => String(r.id));
   }
 
   async allPeople() {

@@ -12,6 +12,8 @@ import fs from 'fs';
 import path from 'path';
 import { PcoClient } from './pco.mjs';
 import { buildProposal } from '../engine/engine.js';
+import { computeFolderAssignments } from '../engine/folders.js';
+import { buildFolderTree } from '../engine/campus.js';
 import { greerRulesForFolder, emptyRules, migrateRules, isGreerAdultFolder } from '../engine/rules.js';
 import {
   defaultPlanMonth,
@@ -46,6 +48,10 @@ function uniq(list) {
   const out = [];
   for (const x of list) if (x && !out.includes(x)) out.push(x);
   return out;
+}
+
+function collapse(text) {
+  return String(text == null ? '' : text).replace(/\s+/g, ' ').trim();
 }
 
 // ---------- Supabase (service role, server side only) ----------
@@ -129,9 +135,48 @@ async function main() {
 
   console.log(`Planning month: ${month} (${dryRun ? 'dry run' : 'writing to Supabase'})`);
 
-  // 1. Service types (folders)
-  const pcoTypes = await pco.serviceTypes();
-  console.log(`Planning Center service types: ${pcoTypes.length}`);
+  // 1. Service types (folders) and their Planning Center folder tree.
+  const [rawTypes, rawFolders, rawCampuses] = await Promise.all([
+    pco.rawServiceTypes(),
+    pco.folders().catch(() => []),
+    pco.campuses().catch(() => []),
+  ]);
+  // Parents usually come with /service_types. If some are missing, use
+  // GET /folders/{id}/service_types as the fallback.
+  const folderTypeIds = new Map();
+  let assignments = computeFolderAssignments(rawTypes, rawFolders, rawCampuses, folderTypeIds);
+  if (assignments.some((a) => !a.folder_id) && rawFolders.length) {
+    for (const f of rawFolders) {
+      if (folderTypeIds.has(String(f.id))) continue;
+      try {
+        folderTypeIds.set(String(f.id), await pco.folderServiceTypeIds(f.id));
+      } catch (err) {
+        // folder without service types (or no access) is skipped
+      }
+    }
+    assignments = computeFolderAssignments(rawTypes, rawFolders, rawCampuses, folderTypeIds);
+  }
+  const assignById = new Map(assignments.map((a) => [String(a.id), a]));
+  const pcoTypes = rawTypes.map((r) => {
+    const id = String(r.id);
+    const a = assignById.get(id) || {
+      folder_id: '', folder_name: '', folder_path: '', pco_campus: '',
+    };
+    return {
+      id,
+      name: collapse(r.attributes && r.attributes.name),
+      folder_id: a.folder_id || '',
+      folder_name: a.folder_name || '',
+      folder_path: a.folder_path || '',
+      pco_campus: a.pco_campus || '',
+    };
+  });
+  const folderTree = buildFolderTree(pcoTypes);
+  console.log(`Planning Center service types: ${pcoTypes.length}; folders: ${rawFolders.length}; with a folder path: ${pcoTypes.filter((t) => t.folder_path).length}`);
+  for (const node of folderTree) {
+    const sub = node.children.length ? `, ${node.children.length} subfolder${node.children.length === 1 ? '' : 's'}` : '';
+    console.log(`  ${node.name}${node.campus && node.campus !== node.name ? ` [${node.campus}]` : ''}: ${node.ids.length} service type${node.ids.length === 1 ? '' : 's'}${sub}`);
+  }
   let folders;
   if (db) {
     const existing = await db.get('service_types?select=id,name,enabled&order=name.asc');
@@ -140,14 +185,30 @@ async function main() {
     if (fresh.length) {
       await db.upsert(
         'service_types',
-        fresh.map((t) => ({ id: t.id, name: t.name, enabled: isGreerAdultFolder(t.name), sort: 0 })),
+        fresh.map((t) => ({
+          id: t.id,
+          name: t.name,
+          enabled: isGreerAdultFolder(t.name),
+          sort: 0,
+          folder_id: t.folder_id,
+          folder_name: t.folder_name,
+          folder_path: t.folder_path,
+          pco_campus: t.pco_campus,
+        })),
         'id'
       );
     }
     if (pcoTypes.length) {
       await db.upsert(
         'service_types',
-        pcoTypes.map((t) => ({ id: t.id, name: t.name })),
+        pcoTypes.map((t) => ({
+          id: t.id,
+          name: t.name,
+          folder_id: t.folder_id,
+          folder_name: t.folder_name,
+          folder_path: t.folder_path,
+          pco_campus: t.pco_campus,
+        })),
         'id'
       );
     }

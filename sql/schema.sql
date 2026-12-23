@@ -20,8 +20,17 @@ create table if not exists public.service_types (
 );
 
 -- Campus override for existing databases (safe to run again).
--- Empty means: derive the campus from the service type name prefix.
+-- Empty means: use the Planning Center folder campus, or fall back to the
+-- service type name prefix when the folder has no campus.
 alter table public.service_types add column if not exists campus text not null default '';
+
+-- Planning Center folder tree info, filled by the sync (safe to run again).
+-- Rows from before this sync have NULL here and fall back to name prefixes.
+-- Empty strings mean the service type is in no Planning Center folder ("Other").
+alter table public.service_types add column if not exists folder_id text;
+alter table public.service_types add column if not exists folder_name text;
+alter table public.service_types add column if not exists folder_path text;
+alter table public.service_types add column if not exists pco_campus text;
 
 -- Who may sign in, which folders they can see, and whether they can edit.
 create table if not exists public.allowlist (

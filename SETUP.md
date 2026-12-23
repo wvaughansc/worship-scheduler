@@ -18,7 +18,7 @@ This file lists exactly what to click. The code is already in `wvaughansc/worshi
 ## 2. Create the tables and security rules
 
 1. In the Supabase dashboard for the new project, open **SQL Editor -> New query**.
-2. Paste the entire contents of `sql/schema.sql` from this repo and click **Run**. (Upgrading an existing project: run the same file again. It is safe to run more than once. It adds the `service_types.campus` column for campus overrides and the `schedule_plans` and `schedule_history` tables used by the Schedule tab and the Run button, with their triggers, policies and grants.)
+2. Paste the entire contents of `sql/schema.sql` from this repo and click **Run**. (Upgrading an existing project: run the same file again. It is safe to run more than once. It adds the `service_types` folder columns `folder_id`, `folder_name`, `folder_path` and `pco_campus` for the Planning Center folder tree, keeps `service_types.campus` as the override, and adds the `schedule_plans` and `schedule_history` tables with their triggers, policies and grants.)
 3. The last statement adds the first allowlist row for `wvaughan@gracechurchsc.org` (editor, admin). If Will's Google / Planning Center email is different, run:
    ```sql
    update public.allowlist set email = 'his-real-email@example.com' where email = 'wvaughan@gracechurchsc.org';
@@ -122,7 +122,9 @@ To rotate the token later, make a new fine-grained token and run `supabase secre
    - Seeds Greer rules for the Greer adult folder (see README); other folders get an empty rules file (default: at most once a month, no back-to-back).
    - Upgrades stored rules from `schemaVersion` 1 to 2 when needed (and applies the new Greer seed values where the stored value still matches the old seed).
    - Saves that month's Planning Center plans to `schedule_plans` (so the app can show "In Planning Center" before a proposal exists).
+   - Reads all Planning Center folders and every service type's parent folder, and stores `folder_id`, `folder_name`, `folder_path` and `pco_campus` on each service type (service types with no folder get empty strings).
    - Writes the month's proposal to `schedules`; any replaced proposal is kept in `schedule_history`.
+   - Re-run the workflow once after this update so the folder paths fill in. Until then the app falls back to the old name-prefix grouping.
 3. If the Action fails, open the run log. The usual causes are a missing secret or a Supabase URL/key mismatch.
 
 ## 8. Sign in and finish setup in the app
@@ -130,8 +132,8 @@ To rotate the token later, make a new fine-grained token and run `supabase secre
 1. Open `https://wvaughansc.github.io/worship-scheduler/` and click **Sign in with Google** with the allowlisted email.
 2. Open the **Access** tab (admin only):
    - Turn on the folders you want the Action to build (Students, Forge, ...).
-   - Folders are grouped by campus. Each folder has a campus field: type a campus to override the name prefix, or leave it blank to use the prefix.
-   - Add each worship leader's email: role Editor or Viewer, tick the campus or individual folders they can see (a campus checkbox ticks or clears every folder in that campus), choose their home folder, press **Save** on their row. Editors can change rules and save schedule edits only in their home folder; other folders open read-only. Viewers are read-only everywhere.
+   - Folders are shown in the Planning Center folder tree (campus folders at the top, subfolders inside, then service types) with expand/collapse. Each service type has a campus field: it is a fallback for ordering and for folders Planning Center has no campus on; leave it blank to use Planning Center (or the name prefix for old rows).
+   - Add each worship leader's email: role Editor or Viewer, tick the folder nodes or individual service types they can see (a folder checkbox ticks or clears every service type under it, including subfolders; a partial mark shows when only some are ticked), choose their home folder, press **Save** on their row. Editors can change rules and save schedule edits only in their home folder; other folders open read-only. Viewers are read-only everywhere.
 3. Open the **Rules** tab for a folder to review or change rules, or click **Start with AI** to copy the prompt plus the current rules file. Paste the AI's JSON answer into **Import rules -> Check file -> Confirm and save**.
 4. Run the Action again with the new folder enabled to build its first proposal. After that, editors can press **Run** in the Schedule tab for their home folder and month.
 

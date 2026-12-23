@@ -27,7 +27,15 @@ import {
   diffRules,
   migrateRules,
 } from '../engine/rules.js';
-import { buildCampusTree, campusSelectionState, toggleCampusSelection } from '../engine/campus.js';
+import {
+  buildFolderTree,
+  flattenFolderTree,
+  treeSelectGroups,
+  findFolderNode,
+  folderNodeSelectionState,
+  toggleFolderNodeSelection,
+  folderCampus,
+} from '../engine/campus.js';
 import {
   NO_PLANS_MESSAGE,
   RUN_FAILED_MESSAGE,
@@ -155,10 +163,11 @@ function canEdit() {
 function renderHeader() {
   const folders = visibleFolders();
   const sel = $('#folderSelect');
-  const tree = buildCampusTree(folders);
-  sel.innerHTML = tree
-    .map((group) => `<optgroup label="${esc(group.campus)}">${group.folders
-      .map((f) => `<option value="${esc(f.id)}" ${state.folder && f.id === state.folder.id ? 'selected' : ''}>${esc(f.name)}${f.enabled ? '' : ' (not enabled)'}</option>`)
+  const tree = buildFolderTree(folders);
+  const groups = treeSelectGroups(tree, { suffix: (f) => (f.enabled ? '' : ' (not enabled)') });
+  sel.innerHTML = groups
+    .map((group) => `<optgroup label="${esc(group.label)}">${group.options
+      .map((o) => `<option value="${esc(o.value)}" ${state.folder && o.value === state.folder.id ? 'selected' : ''}>${esc(o.label)}</option>`)
       .join('')}</optgroup>`)
     .join('');
   const home = homeFolderId();
@@ -1040,12 +1049,18 @@ async function loadAccess() {
     state.api.select('service_types', 'select=*&order=name.asc'),
   ]);
   state.allFolders = folderRows || [];
-  state.access = { allow: (allowRows || []).map((r) => ({ ...r, folders: [...(r.folders || [])] })), expanded: new Set() };
-  // Start with every campus that already has ticked folders expanded.
-  for (const group of buildCampusTree(state.allFolders || [])) {
+  state.access = {
+    allow: (allowRows || []).map((r) => ({ ...r, folders: [...(r.folders || [])] })),
+    expanded: new Set(),
+    foldersExpanded: new Set(),
+  };
+  const tree = buildFolderTree(state.allFolders || []);
+  for (const node of tree) state.access.foldersExpanded.add(node.key);
+  // Start with every folder that already has ticked service types expanded.
+  for (const flat of flattenFolderTree(tree)) {
     for (const row of state.access.allow) {
-      if (campusSelectionState(group.folders.map((f) => f.id), row.folders) !== 'none') {
-        state.access.expanded.add(`${row.email}|${group.key}`);
+      if (folderNodeSelectionState(flat.node, row.folders) !== 'none') {
+        state.access.expanded.add(`${row.email}|${flat.key}`);
       }
     }
   }
@@ -1053,78 +1068,136 @@ async function loadAccess() {
   renderAccess();
 }
 
-function campusTreeHtml(row, folders) {
-  const tree = buildCampusTree(folders);
-  if (!tree.length) return '<span class="muted">No folders yet.</span>';
-  let html = '<div class="campus-tree">';
-  for (const group of tree) {
-    const ids = group.folders.map((f) => f.id);
-    const st = campusSelectionState(ids, row.folders);
-    const openKey = `${row.email}|${group.key}`;
-    const expanded = state.access.expanded.has(openKey);
-    html += `<div class="campus-node" data-campus-node="${esc(openKey)}">
+function allowNodeHtml(node, row) {
+  const st = folderNodeSelectionState(node, row.folders);
+  const openKey = `${row.email}|${node.key}`;
+  const expanded = state.access.expanded.has(openKey);
+  const count = node.ids.length;
+  let html = `<div class="campus-node tree-node" data-campus-node="${esc(openKey)}">
       <div class="campus-row">
-        <input type="checkbox" data-change="allow-campus" data-email="${esc(row.email)}" data-campus="${esc(group.key)}" ${st === 'all' ? 'checked' : ''} aria-label="All ${esc(group.campus)} folders">
-        <button type="button" class="campus-toggle" data-action="toggle-campus" data-key="${esc(openKey)}" aria-expanded="${expanded ? 'true' : 'false'}" aria-label="Show folders for ${esc(group.campus)}">${expanded ? '▾' : '▸'}</button>
-        <strong>${esc(group.campus)}</strong>
-        <span class="muted small">${ids.length} folder${ids.length === 1 ? '' : 's'}</span>
+        <input type="checkbox" data-change="allow-node" data-email="${esc(row.email)}" data-node="${esc(node.key)}" ${st === 'all' ? 'checked' : ''} aria-label="All ${esc(node.path)} folders">
+        <button type="button" class="campus-toggle" data-action="toggle-campus" data-key="${esc(openKey)}" aria-expanded="${expanded ? 'true' : 'false'}" aria-label="Show folders under ${esc(node.path)}">${expanded ? '▾' : '▸'}</button>
+        <strong>${esc(node.name)}</strong>
+        <span class="muted small">${count} folder${count === 1 ? '' : 's'}</span>
       </div>
       <div class="campus-children${expanded ? '' : ' hidden'}" data-campus-children="${esc(openKey)}">
-        ${group.folders
+        ${node.folders
           .map((f) => `<label class="checkbox-line"><input type="checkbox" data-change="allow-folder" data-email="${esc(row.email)}" data-folder="${esc(f.id)}" ${row.folders.includes(f.id) ? 'checked' : ''}> ${esc(f.name)}</label>`)
           .join('')}
+        ${node.children.map((child) => allowNodeHtml(child, row)).join('')}
       </div>
     </div>`;
-  }
-  html += '</div>';
   return html;
 }
 
-// Campus checkboxes show a partial state when only some folders under the campus are ticked.
+function campusTreeHtml(row, folders) {
+  const tree = buildFolderTree(folders);
+  if (!tree.length) return '<span class="muted">No folders yet.</span>';
+  return `<div class="campus-tree">${tree.map((node) => allowNodeHtml(node, row)).join('')}</div>`;
+}
+
+// Folder checkboxes show a partial state when only some service types under the node are ticked.
 function syncCampusIndeterminate() {
   if (!state.access) return;
-  const tree = buildCampusTree(state.allFolders || []);
-  $$('input[data-change="allow-campus"]').forEach((el) => {
+  const tree = buildFolderTree(state.allFolders || []);
+  $$('input[data-change="allow-node"]').forEach((el) => {
     const row = state.access.allow.find((r) => r.email === el.dataset.email);
-    const group = tree.find((g) => g.key === el.dataset.campus);
-    const st = group && row ? campusSelectionState(group.folders.map((f) => f.id), row.folders) : 'none';
+    const node = findFolderNode(tree, el.dataset.node);
+    const st = node && row ? folderNodeSelectionState(node, row.folders) : 'none';
     el.checked = st === 'all';
     el.indeterminate = st === 'some';
   });
+}
+
+// Show or hide folder tree rows in the Folders table from the expanded set.
+function applyFolderTreeVisibility() {
+  const table = $('#foldersTable');
+  if (!table || !state.access) return;
+  const bodies = new Map();
+  $$('tbody[data-tree-node]', table).forEach((el) => bodies.set(el.dataset.treeNode, el));
+  const expanded = state.access.foldersExpanded;
+  for (const [key, el] of bodies) {
+    let visible = true;
+    let parent = el.dataset.treeParent || '';
+    while (parent) {
+      if (!expanded.has(parent)) { visible = false; break; }
+      const pEl = bodies.get(parent);
+      parent = pEl ? (pEl.dataset.treeParent || '') : '';
+    }
+    el.classList.toggle('hidden', !visible);
+    const btn = el.querySelector('button[data-action="toggle-folder-node"]');
+    if (btn) {
+      const open = expanded.has(key);
+      btn.textContent = open ? '▾' : '▸';
+      btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    }
+  }
+}
+
+function folderTreeTableHtml(tree, folders) {
+  if (!folders.length) {
+    return '<tbody><tr><td colspan="7" class="muted">No folders yet. Folders are loaded from Planning Center when a schedule is built.</td></tr></tbody>';
+  }
+  const parts = [];
+  const walk = (nodes, parentKey, depth) => {
+    for (const node of nodes) {
+      const count = node.ids.length;
+      const open = state.access.foldersExpanded.has(node.key);
+      let body = `<tbody class="folder-tree-body" data-tree-node="${esc(node.key)}" data-tree-parent="${esc(parentKey)}">
+        <tr class="campus-head tree-head"><td colspan="7"><div class="tree-head-row" style="padding-left:${depth * 18}px">
+          <button type="button" class="campus-toggle" data-action="toggle-folder-node" data-key="${esc(node.key)}" aria-expanded="${open ? 'true' : 'false'}" aria-label="Show folders under ${esc(node.path)}">${open ? '▾' : '▸'}</button>
+          <strong>${esc(node.name)}</strong>
+          <span class="muted small">${count} folder${count === 1 ? '' : 's'}${node.campus && node.campus !== node.name ? ` · ${esc(node.campus)}` : ''}</span>
+        </div></td></tr>`;
+      for (const f of node.folders) {
+        const synced = f.last_synced_at ? new Date(f.last_synced_at).toLocaleString('en-US', { timeZone: 'America/New_York' }) : '—';
+        const fallbackCampus = node.campus || folderCampus(f);
+        body += `<tr class="campus-folder">
+          <td><input type="checkbox" data-change="folder-enabled" data-id="${esc(f.id)}" ${f.enabled ? 'checked' : ''} aria-label="Enable ${esc(f.name)}"></td>
+          <td>${esc(f.name)}${f.folder_path ? `<div class="muted small">${esc(f.folder_path)}</div>` : ''}</td>
+          <td><input type="text" class="campus-input" data-change="folder-campus" data-id="${esc(f.id)}" value="${esc(f.campus || '')}" placeholder="${esc(fallbackCampus)}" aria-label="Campus for ${esc(f.name)}"></td>
+          <td><code>${esc(f.id)}</code></td>
+          <td>${esc((f.positions || []).join(', ') || '—')}</td>
+          <td class="num">${(f.roster || []).length}</td>
+          <td class="small muted">${esc(synced)}</td>
+        </tr>`;
+      }
+      body += '</tbody>';
+      parts.push(body);
+      walk(node.children, node.key, depth + 1);
+    }
+  };
+  walk(tree, '', 0);
+  return parts.join('');
+}
+
+function groupedFolderOptionsHtml(groups, selected, placeholder) {
+  let html = placeholder ? `<option value="">${esc(placeholder)}</option>` : '';
+  for (const group of groups) {
+    html += `<optgroup label="${esc(group.label)}">${group.options
+      .map((o) => `<option value="${esc(o.value)}" ${String(selected) === String(o.value) ? 'selected' : ''}>${esc(o.label)}</option>`)
+      .join('')}</optgroup>`;
+  }
+  return html;
 }
 
 function renderAccess() {
   const a = state.access;
   if (!a) return;
   const folders = state.allFolders || [];
-  const tree = buildCampusTree(folders);
+  const tree = buildFolderTree(folders);
   let html = `<section class="card"><h2>Folders (Planning Center service types)</h2>
-    <p class="hint">Each service type is a schedulable folder, grouped by campus. Turned-on folders appear in the folder dropdown. The roster and positions refresh when a schedule is built. The campus comes from the service type name prefix until you set a campus here; that value overrides the name.</p>
-    <div class="table-wrap"><table class="plain"><thead><tr><th>On</th><th>Folder</th><th>Campus</th><th>Service type id</th><th>Positions found</th><th>Roster</th><th>Last synced</th></tr></thead><tbody>`;
-  for (const group of tree) {
-    html += `<tr class="campus-head"><td colspan="7"><strong>${esc(group.campus)}</strong> <span class="muted small">${group.folders.length} folder${group.folders.length === 1 ? '' : 's'}</span></td></tr>`;
-    for (const f of group.folders) {
-      const synced = f.last_synced_at ? new Date(f.last_synced_at).toLocaleString('en-US', { timeZone: 'America/New_York' }) : '—';
-      html += `<tr class="campus-folder">
-        <td><input type="checkbox" data-change="folder-enabled" data-id="${esc(f.id)}" ${f.enabled ? 'checked' : ''} aria-label="Enable ${esc(f.name)}"></td>
-        <td>${esc(f.name)}</td>
-        <td><input type="text" class="campus-input" data-change="folder-campus" data-id="${esc(f.id)}" value="${esc(f.campus || '')}" placeholder="${esc(group.campus)}" aria-label="Campus for ${esc(f.name)}"></td>
-        <td><code>${esc(f.id)}</code></td>
-        <td>${esc((f.positions || []).join(', ') || '—')}</td>
-        <td class="num">${(f.roster || []).length}</td>
-        <td class="small muted">${esc(synced)}</td>
-      </tr>`;
-    }
-  }
-  if (!folders.length) html += '<tr><td colspan="7" class="muted">No folders yet. Folders are loaded from Planning Center when a schedule is built.</td></tr>';
-  html += '</tbody></table></div></section>';
+    <p class="hint">Folders follow the Planning Center folder tree: campus folders at the top, subfolders inside, then service types. Turned-on service types appear in the folder dropdown. The roster and positions refresh when a schedule is built. The campus field is a fallback for ordering and for folders Planning Center has no campus on; leave it blank to use Planning Center.</p>
+    <div class="table-wrap"><table class="plain" id="foldersTable"><thead><tr><th>On</th><th>Folder</th><th>Campus</th><th>Service type id</th><th>Positions found</th><th>Roster</th><th>Last synced</th></tr></thead>${folderTreeTableHtml(tree, folders)}</table></div></section>`;
 
   html += `<section class="card"><h2>Allowlist</h2>
-    <p class="hint">Only these emails can see anything after Google sign-in. Give each leader a home folder (editable if editor) and the folders they may view. A campus checkbox ticks or clears every folder in that campus. Other folders stay read-only: editors edit their home folder only, and viewers are read-only everywhere.</p>
+    <p class="hint">Only these emails can see anything after Google sign-in. Give each leader a home folder (editable if editor) and the folders they may view. A folder checkbox ticks or clears every service type under it, including subfolders; a partial mark shows when only some are ticked. Other folders stay read-only: editors edit their home folder only, and viewers are read-only everywhere.</p>
     <div class="table-wrap"><table><thead><tr><th>Email</th><th>Role</th><th>Admin</th><th>Folders they can see</th><th>Home folder</th><th>Active</th><th></th></tr></thead><tbody>`;
   for (const row of a.allow) {
-    const homePool = row.folders.length ? folders.filter((f) => row.folders.includes(f.id) || f.id === row.home_folder) : folders;
-    const homeOptions = optionList(homePool.map((f) => ({ value: f.id, label: f.name })), row.home_folder || '', homePool.length ? 'First enabled folder' : 'Tick folders first');
+    const pool = row.folders.length ? new Set([...row.folders, row.home_folder].filter(Boolean)) : null;
+    const groups = treeSelectGroups(tree, pool ? { filter: (id) => pool.has(id) } : {});
+    const optionCount = groups.reduce((n, g) => n + g.options.length, 0);
+    const homeOptions = groupedFolderOptionsHtml(groups, row.home_folder || '', optionCount ? 'First enabled folder' : 'Tick folders first');
     html += `<tr data-allow-row="${esc(row.email)}">
       <td><strong>${esc(row.email)}</strong></td>
       <td><select data-change="allow-field" data-email="${esc(row.email)}" data-field="role">
@@ -1149,10 +1222,11 @@ function renderAccess() {
       <label class="checkbox-line"><input type="checkbox" id="newAllowAdmin"> Admin</label>
       <button class="btn" type="button" data-action="add-allow">Add to allowlist</button>
     </div>
-    <p class="hint">After adding, tick the campus or folders they can see, choose their home folder and press Save on their row. Only ticked folders can be the home folder.</p>
+    <p class="hint">After adding, tick the folders they can see, choose their home folder and press Save on their row. Only ticked folders can be the home folder.</p>
   </section>
   <footer class="page-foot">Admins can see every folder and manage the allowlist. Folders not in a leader's list are hidden from them. Only the home folder of an editor is editable; all other folders stay read-only.</footer>`;
   $('#main').innerHTML = html;
+  applyFolderTreeVisibility();
   syncCampusIndeterminate();
 }
 
@@ -1357,6 +1431,14 @@ async function onClick(e) {
       if (children) children.classList.toggle('hidden', !willOpen);
       el.textContent = willOpen ? '▾' : '▸';
       el.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+      return;
+    }
+    if (action === 'toggle-folder-node') {
+      const key = el.dataset.key;
+      const s = state.access.foldersExpanded;
+      if (s.has(key)) s.delete(key);
+      else s.add(key);
+      applyFolderTreeVisibility();
       return;
     }
     if (action === 'save-allow') {
@@ -1600,12 +1682,12 @@ async function onChange(e) {
       return;
     }
 
-    if (change === 'allow-campus') {
+    if (change === 'allow-node') {
       const row = state.access.allow.find((r) => r.email === el.dataset.email);
       if (!row) return;
-      const group = buildCampusTree(state.allFolders || []).find((g) => g.key === el.dataset.campus);
-      if (!group) return;
-      row.folders = toggleCampusSelection(row.folders || [], group.folders.map((f) => f.id), el.checked);
+      const node = findFolderNode(buildFolderTree(state.allFolders || []), el.dataset.node);
+      if (!node) return;
+      row.folders = toggleFolderNodeSelection(row.folders || [], node, el.checked);
       renderAccess();
       return;
     }

@@ -21,6 +21,8 @@ engine/                    shared rules + scheduling engine (browser and Node)
   engine/ai-prompt.js      "Start with AI" prompt text (one place)
   engine/rules-view.js     Rules tab people list (team roster only) and search helpers
   engine/schedule-view.js  Schedule tab helpers: "In Planning Center" rows, Run permission, plain status text
+  engine/campus.js         folder tree from stored rows (Access tab, allowlist, pickers) + legacy campus fallback
+  engine/folders.js        Planning Center folders -> stored folder id, name, path and campus per service type
   engine/dates.js          date helpers (America/New_York)
 scripts/                   GitHub Action (Node 20, no dependencies)
   scripts/pco.mjs          read-only Planning Center client
@@ -35,7 +37,7 @@ tests/                     engine, validator, Greer rule and Schedule tab tests 
 
 | Table | Purpose |
 | --- | --- |
-| `service_types` | Folders (Planning Center service types): `id` = PCO service type id, `name`, `enabled`, `roster` (JSON, team roster from the people on the service type's teams in Planning Center only), `positions` (JSON), `last_synced_at`. |
+| `service_types` | Folders (Planning Center service types): `id` = PCO service type id, `name`, `enabled`, `roster` (JSON, team roster from the people on the service type's teams in Planning Center only), `positions` (JSON), `last_synced_at`, `folder_id`, `folder_name`, `folder_path` (for example `Greer / Adult Worship`), `pco_campus` (from the Planning Center folder's campus relationship) and `campus` (admin override, fallback only). |
 | `allowlist` | `email` (lowercase), `role` (`editor` or `viewer`), `is_admin`, `folders` (text[] of service type ids), `home_folder`, `active`. |
 | `pco_people` | Snapshot of every Planning Center person, for the rules "add person" search only. It is never used as the roster or for scheduling. |
 | `rules` | Current rules file per folder (`folder_id` -> JSON), `version`, `updated_by`, `updated_at`. |
@@ -96,7 +98,7 @@ Seeded automatically the first time the Action builds the Greer adult folder (or
 - On demand: **Actions -> Worship schedule -> Run workflow**, optional `month` (`YYYY-MM`) and `folder` (service type id or part of the name; blank = all enabled folders).
 - Monthly on the 20th at 14:00 UTC: next month, all enabled folders.
 
-Each run: lists service types, snapshots Planning Center people, builds each target folder's roster and rules (seed Greer or empty rules when missing), reads plans (previous, target, and start of next month), blockouts and other-service assignments, saves the target month's plans to `schedule_plans`, builds the proposal with that folder's rules, and upserts `schedules` (which also snapshots the replaced proposal into `schedule_history`). If a folder has no plans in the month, it saves a note telling the leader to create the plans in Planning Center first.
+Each run: lists service types and all Planning Center folders (`GET /folders`, paginated) and works out every service type's parent folder, full folder path (for example `Greer / Adult Worship`) and campus (from the folder's campus relationship; fallback `GET /folders/{id}/service_types` when the parent link is missing), stores them on `service_types`, builds the folder tree once and logs the top-level counts, snapshots Planning Center people, builds each target folder's roster and rules (seed Greer or empty rules when missing), reads plans (previous, target, and start of next month), blockouts and other-service assignments, saves the target month's plans to `schedule_plans`, builds the proposal with that folder's rules, and upserts `schedules` (which also snapshots the replaced proposal into `schedule_history`). If a folder has no plans in the month, it saves a note telling the leader to create the plans in Planning Center first.
 
 The **Run** button in the Schedule tab calls the `run-schedule` Edge Function. The function verifies the signed-in user, checks the allowlist with the service role key, checks the same editor rule as the app, and starts `.github/workflows/schedule.yml` through a fine-grained GitHub token held only in function secrets. It returns a run id and reports queued/running/finished plus the conclusion. The page never holds a GitHub token and shows only plain messages. If the function is not deployed, the page says building from the page is not set up yet and asks the admin to check setup.
 
@@ -121,8 +123,21 @@ npm test
 - **History tab.** Last 10 versions with who changed what, and restore.
 - **Access tab (admin).** Turn folders on/off, edit a folder's campus override, manage the allowlist (email, role, admin, folders, home folder, active).
 
-### Campus tree
+### Folder tree
 
-Folders (Planning Center service types) are grouped by campus. The campus comes from the service type name prefix (the text before the first space, ignoring case: `Greer 9am & 11am Service` -> Greer, `Pelham Students` -> Pelham). A name with no sensible prefix (for example `9am Service`) is grouped under the full service type name. Admins can type a campus override on a folder in the Access tab (`service_types.campus`; empty means derive from the name).
+Folders follow the real Planning Center folder tree, not a guess from names. The sync reads Planning Center folders (campus folders at the top, subfolders inside) and stores on each service type `folder_id`, `folder_name`, `folder_path` and `pco_campus`. The page builds the tree from the rows it already loaded, so it makes no extra network calls.
 
-The Access tab shows folders grouped by campus; the folder dropdown uses the same campus groups. In the allowlist, each row has a campus tree: a campus checkbox ticks or clears every folder in that campus, shows checked when all are ticked and a partial state when only some are, and a small arrow expands/collapses the individual folder checkboxes. Only ticked folders can be chosen as the home folder.
+Rules for the tree (in `engine/campus.js`):
+
+- Service types nest under their folder path. The top segment is a campus folder, subfolders nest inside, and service types are the leaves.
+- A service type synced with no Planning Center folder goes under **Other**.
+- Old rows with no folder fields at all fall back to the earlier name-prefix grouping (`Greer 9am & 11am Service` -> Greer, `Pelham Students` -> Pelham, `9am Service` -> `9am Service`), so existing data keeps working before the next sync.
+- `service_types.campus` (admin override) stays as a fallback for ordering and for folders that have no Planning Center campus. Empty means use Planning Center, or the name prefix for old rows.
+
+The tree is used everywhere folders are listed or chosen:
+
+- **Access tab, Folders table:** grouped by the tree with expand/collapse. Each service type row shows its folder path and the campus override field (placeholder = fallback campus).
+- **Access tab, Folders they can see:** the same tree with a checkbox per folder node. Ticking a folder node ticks every service type under it, including subfolders. A node shows checked when all are ticked and a partial mark when only some are. The arrow expands/collapses child nodes and service types.
+- **Header Folder picker and home folder dropdown:** nested optgroups in tree order, labelled with the folder path (for example `Greer / Adult Worship`).
+
+Only ticked service types can be chosen as the home folder.

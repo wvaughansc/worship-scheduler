@@ -181,6 +181,9 @@ ul.viol li { margin-bottom: 6px; font-size: 13px; }
 .campus-children { margin: 4px 0 2px 26px; padding-left: 10px; border-left: 2px solid var(--line); display: flex; flex-direction: column; gap: 3px; }
 .campus-children.hidden { display: none; }
 tr.campus-head td { background: #f8f6f0; color: var(--navy); font-weight: 600; }
+.tree-head-row { display: flex; align-items: center; gap: 8px; }
+.tree-node .campus-children { margin-left: 20px; }
+tbody.folder-tree-body.hidden { display: none; }
 .campus-input { width: 100%; min-width: 90px; }
 .ignore-input { width: 100%; min-width: 110px; }
 
