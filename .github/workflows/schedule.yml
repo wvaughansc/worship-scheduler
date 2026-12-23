@@ -1,20 +1,27 @@
 name: Worship schedule
 
-# Reads Planning Center (read-only) and writes the month's proposals to Supabase.
+# Reads Planning Center (read-only) and writes to Supabase.
+# A normal run refreshes Planning Center data and the month's plans only.
+# Proposals are built only when build is true (the Run button sets it).
 # It NEVER writes to Planning Center.
 on:
   workflow_dispatch:
     inputs:
       month:
-        description: "Month to plan (YYYY-MM). Leave blank for next month."
+        description: "Month to refresh (YYYY-MM). Leave blank for next month."
         required: false
         default: ""
       folder:
         description: "Folder: Planning Center service type id or name. Leave blank for all enabled folders."
         required: false
         default: ""
+      build:
+        description: "Build and save proposals. Leave off to only refresh Planning Center data."
+        required: false
+        type: boolean
+        default: false
   schedule:
-    # 20th of each month at 14:00 UTC (9/10 AM Eastern): proposes the next month.
+    # 20th of each month at 14:00 UTC (9/10 AM Eastern): refreshes next month.
     - cron: "0 14 20 * *"
 
 permissions:
@@ -35,7 +42,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 20
-      - name: Build proposals and save to Supabase
+      - name: Refresh Planning Center data and build proposals when asked
         run: node scripts/sync.mjs
         env:
           PCO_CLIENT_ID: ${{ secrets.PCO_CLIENT_ID }}
@@ -44,3 +51,4 @@ jobs:
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           MONTH: ${{ inputs.month }}
           FOLDER: ${{ inputs.folder }}
+          BUILD: ${{ inputs.build }}
