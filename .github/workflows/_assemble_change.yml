@@ -1,0 +1,24 @@
+name: Assemble change
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  assemble:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply patch
+        run: |
+          set -e
+          cat .upload/f8_aa .upload/f8_ab .upload/f8_ac | gunzip > /tmp/change.patch
+          echo "db3f29b7653b257939bd31373ec95e5e6eb4906b2969e0ab9336435f376bbb3d  /tmp/change.patch" | sha256sum -c -
+          git apply --whitespace=nowarn /tmp/change.patch
+          git rm -r .upload
+          rm -f .github/workflows/_assemble_change.yml
+          git config user.name "wvaughansc"
+          git config user.email "will102.mail@gmail.com"
+          git add -A
+          git commit -m "Round 8: faster live plans and background prefetch"
+          for i in 1 2 3 4 5; do if git push origin HEAD:main; then exit 0; fi; sleep 3; done
+          exit 1
