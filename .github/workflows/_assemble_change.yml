@@ -10,20 +10,18 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: main
-      - name: Rebuild changed files
+      - name: Apply patch
         run: |
           set -euo pipefail
-          cat .upload/chunk_?? > /tmp/change.b64
-          tr -d '\r\n ' < /tmp/change.b64 | base64 -d > /tmp/change.tgz
-          rm -rf /tmp/change_out && mkdir -p /tmp/change_out
-          tar -xzf /tmp/change.tgz -C /tmp/change_out
-          cp -r /tmp/change_out/. .
+          cat .upload/chunk_00 .upload/chunk_01 | gunzip > /tmp/change.patch || true
+          test -s /tmp/change.patch
+          git apply --whitespace=nowarn /tmp/change.patch
           git rm -r --quiet .upload || true
           rm -f .github/workflows/_assemble_change.yml
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
-          git commit -m "Rules list uses team roster only; scheduler uses team roster only"
+          git commit -m "Rules list shows team roster only; scheduler and sync use team roster only"
           for i in 1 2 3; do
             if git push origin HEAD:main; then exit 0; fi
             git pull --rebase origin main || true
