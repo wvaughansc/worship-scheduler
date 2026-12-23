@@ -302,7 +302,8 @@ function scheduleBoxView(s) {
   const hasProposal = hasProposalFor(s);
   const plans = schedulePlanSource(s);
   const planCount = plansForMonth(plans, state.month).length;
-  const box = scheduleBoxState({ hasProposal, planCount });
+  const synced = !!(s && s.planMonth);
+  const box = scheduleBoxState({ hasProposal, planCount, synced });
   const mode = hasProposal ? (state.schedMode === 'pco' ? 'pco' : 'proposed') : 'pco';
   return { hasProposal, plans, planCount, box, mode };
 }
@@ -495,6 +496,7 @@ function scheduleCardHtml(s) {
   const editable = canEdit();
   let html = `<section class="card">
       <h2>${esc(box.title)}</h2>`;
+  if (box.refreshNote) html += `<p class="hint refresh-note" style="margin:0 0 8px">${esc(box.refreshNote)}</p>`;
   if (hasProposal) {
     html += `<p class="hint" style="margin:0 0 8px">Proposal built ${esc(generated)}${s.rulesRow ? ` · rules version ${s.rulesRow.version}` : ''}. Planning Center entries for this month are kept and open slots are filled around them. Nothing is ever written to Planning Center.</p>
       <div id="bannerBox">${bannerForSummary(summary)}</div>`;

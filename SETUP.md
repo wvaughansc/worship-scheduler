@@ -115,6 +115,7 @@ To rotate the token later, make a new fine-grained token and run `supabase secre
 1. Repo -> **Actions -> Worship schedule -> Run workflow**.
    - `month`: leave blank (next month) or enter `YYYY-MM`.
    - `folder`: leave blank (all enabled folders) or enter a service type id or part of its name (e.g. `Greer`).
+   - `build`: leave **off** for a normal refresh. The run reads Planning Center plans, blockouts and assignments and saves the month's plans to `schedule_plans`, but writes no proposal. Turn it on only when you want the workflow to build and save a proposal.
 2. First run:
    - Pulls all Planning Center service types into `service_types` as folders. Only the Greer adult folder (name like Greer 9am & 11am, Greer Adult Worship) is turned on; all others start off.
    - Snapshots all Planning Center people into `pco_people`.
@@ -124,7 +125,7 @@ To rotate the token later, make a new fine-grained token and run `supabase secre
    - Saves that month's Planning Center plans to `schedule_plans` (so the app can show "In Planning Center" before a proposal exists and in the same schedule box after).
    - Seeds `ignore_av = true` on a new `Greer 9am & 11am Service` folder only. The SQL in `sql/schema.sql` adds the column and seeds an existing Greer folder once; run it before building so the AV filter applies to that folder.
    - Reads all Planning Center folders and every service type's parent folder, and stores `folder_id`, `folder_name`, `folder_path` and `pco_campus` on each service type (service types with no folder get empty strings).
-   - Writes the month's proposal to `schedules`; any replaced proposal is kept in `schedule_history`.
+   - Writes the month's proposal to `schedules` only when `build` is on (or the Run button dispatches the workflow with `build: true`); any replaced proposal is kept in `schedule_history`. A normal run leaves saved proposals as they are.
    - Re-run the workflow once after this update so the folder paths fill in. Until then the app falls back to the old name-prefix grouping.
 3. If the Action fails, open the run log. The usual causes are a missing secret or a Supabase URL/key mismatch.
 
@@ -137,10 +138,10 @@ To rotate the token later, make a new fine-grained token and run `supabase secre
    - Each service type also has an **Ignore AV** checkbox (Audio, Video, Lights, Media, Stream). It is on for Greer 9am & 11am Service after the SQL is run. Turn it on for any folder where another team schedules AV; leave it off for folders that schedule AV themselves.
    - Add each worship leader's email: role Editor or Viewer, tick the folder nodes or individual service types they can see (a folder checkbox ticks or clears every service type under it, including subfolders; a partial mark shows when only some are ticked), choose their home folder, press **Save** on their row. Editors can change rules and save schedule edits only in their home folder; other folders open read-only. Viewers are read-only everywhere.
 3. Open the **Rules** tab for a folder to review or change rules, or click **Start with AI** to copy the prompt plus the current rules file. Paste the AI's JSON answer into **Import rules -> Check file -> Confirm and save**.
-4. Run the Action again with the new folder enabled to build its first proposal. After that, editors can press **Run** in the Schedule tab for their home folder and month.
+4. Run the Action again with the new folder enabled (leave `build` off) to refresh its Planning Center data and plans. The app then shows the month "In Planning Center". To get a proposal, press **Run** in the Schedule tab for that folder and month, or run the workflow by hand with `build` on. The `run-schedule` Edge Function changed in this update (it now passes `build: true`), so redeploy it once with `supabase functions deploy run-schedule --project-ref <project-ref>`.
 
 ## Notes
 
-- The scheduled run on the 20th builds next month for every enabled folder.
+- The scheduled run on the 20th refreshes next month's Planning Center data and plans for every enabled folder. It does not build proposals; a leader presses **Run** when they want one.
 - The Action never writes to Planning Center. The page never writes to Planning Center.
 - To rotate the Supabase service role key, update the `SUPABASE_SERVICE_ROLE_KEY` secret and the anon key in `js/config.js` if you also rotate the anon key.

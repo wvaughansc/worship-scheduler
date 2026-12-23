@@ -27,7 +27,7 @@ engine/                    shared rules + scheduling engine (browser and Node)
   engine/dates.js          date helpers (America/New_York)
 scripts/                   GitHub Action (Node 20, no dependencies)
   scripts/pco.mjs          read-only Planning Center client
-  scripts/sync.mjs         pull PCO, build proposals, write to Supabase
+  scripts/sync.mjs         pull PCO into Supabase; build proposals only when asked
 sql/schema.sql             Supabase tables, row level security, history triggers, first allowlist row
 supabase/functions/run-schedule/  Edge Function: starts a build for the Run button and reports status
 .github/workflows/schedule.yml   monthly + manual Action
@@ -96,12 +96,14 @@ Seeded automatically the first time the Action builds the Greer adult folder (or
 
 `.github/workflows/schedule.yml` runs:
 
-- On demand: **Actions -> Worship schedule -> Run workflow**, optional `month` (`YYYY-MM`) and `folder` (service type id or part of the name; blank = all enabled folders).
-- Monthly on the 20th at 14:00 UTC: next month, all enabled folders.
+- On demand: **Actions -> Worship schedule -> Run workflow**, optional `month` (`YYYY-MM`), `folder` (service type id or part of the name; blank = all enabled folders) and `build` (off by default).
+- Monthly on the 20th at 14:00 UTC: next month, all enabled folders, refresh only.
 
-Each run: lists service types and all Planning Center folders (`GET /folders`, paginated) and works out every service type's parent folder, full folder path (for example `Greer / Adult Worship`) and campus (from the folder's campus relationship; fallback `GET /folders/{id}/service_types` when the parent link is missing), stores them on `service_types`, builds the folder tree once and logs the top-level counts, snapshots Planning Center people, builds each target folder's roster and rules (seed Greer or empty rules when missing), reads plans (previous, target, and start of next month), blockouts and other-service assignments, saves the target month's plans to `schedule_plans`, builds the proposal with that folder's rules, and upserts `schedules` (which also snapshots the replaced proposal into `schedule_history`). If a folder has no plans in the month, it saves a note telling the leader to create the plans in Planning Center first.
+Each run refreshes data: it lists service types and all Planning Center folders (`GET /folders`, paginated) and works out every service type's parent folder, full folder path (for example `Greer / Adult Worship`) and campus (from the folder's campus relationship; fallback `GET /folders/{id}/service_types` when the parent link is missing), stores them on `service_types`, builds the folder tree once and logs the top-level counts, snapshots Planning Center people, builds each target folder's roster and rules (seed Greer or empty rules when missing), reads plans (previous, target, and start of next month), blockouts and other-service assignments, and saves the target month's plans to `schedule_plans`.
 
-The **Run** button in the Schedule tab calls the `run-schedule` Edge Function. The function verifies the signed-in user, checks the allowlist with the service role key, checks the same editor rule as the app, and starts `.github/workflows/schedule.yml` through a fine-grained GitHub token held only in function secrets. It returns a run id and reports queued/running/finished plus the conclusion. The page never holds a GitHub token and shows only plain messages. If the function is not deployed, the page says building from the page is not set up yet and asks the admin to check setup.
+A normal run writes **no proposal**. Workflow input `build` defaults to false, so a hand dispatch or the monthly run only refreshes data and `schedule_plans`; existing saved proposals are left alone. When `build` is true, the run also builds each target folder's proposal with its rules and upserts `schedules` (the trigger snapshots the replaced proposal into `schedule_history`, and the manual-edits confirmation still applies). Local runs build only with `--build` or `BUILD=true`.
+
+The **Run** button in the Schedule tab calls the `run-schedule` Edge Function. The function verifies the signed-in user, checks the allowlist with the service role key, checks the same editor rule as the app, and starts `.github/workflows/schedule.yml` with `build: true` through a fine-grained GitHub token held only in function secrets. It returns a run id and reports queued/running/finished plus the conclusion. The page never holds a GitHub token and shows only plain messages. It never creates a proposal on page load. If the function is not deployed, the page says building from the page is not set up yet and asks the admin to check setup.
 
 Local dry run (no Supabase writes):
 
@@ -121,7 +123,8 @@ npm test
 - **Folders.** Home folder opens by default. Other allowed folders can be viewed read-only. Viewers are read-only everywhere. Editors edit their home folder (admins edit all).
 - **Schedule tab.** The month picker lives in this tab (the header keeps Folder and Sign out). The selected folder and month has ONE schedule box with one shared table (one column per plan, midweek or Saturday plans are normal rows, several service times on one row):
   - When a proposal exists, the box is titled **Proposed Schedule** and has a two-part switch above the table, **Proposed** / **In Planning Center** (default Proposed). Proposed has per-slot dropdowns that re-check live, Save changes stored as `manual_edits`, Reset to proposal and copy table. In Planning Center shows the same table read-only with what Planning Center has now; declined and shadow entries are hidden and confirmed/unconfirmed is shown.
-  - When no proposal exists yet, the same box is titled **In Planning Center** with the note "Existing plan in Planning Center" and shows the current Planning Center assignments in the same table. When the month has no plans, the same box says "No plans in Planning Center for this month yet. Create them in Planning Center first, then run the schedule."
+  - When no proposal exists yet (for example after a normal refresh), the same box is titled **In Planning Center** with the note "Existing plan in Planning Center" and shows the current Planning Center assignments in the same table. The page never creates a proposal by itself. When the month has no plans, the same box says "No plans in Planning Center for this month yet. Create them in Planning Center first, then run the schedule."
+  - When the month has never been refreshed from Planning Center (`schedule_plans` has no row for it), the box shows a small hint: "This month has not been refreshed from Planning Center recently."
   - The box is followed by workload summary, violations/exceptions and final recommendation (when a proposal exists). Editors also get a **Run** button that builds or rebuilds the proposal from the page (through the `run-schedule` Edge Function), shows a "Building…" state, then reloads the month. Run asks for confirmation when the month has saved manual edits. **Previous versions** lists the last 10 replaced proposals and lets editors restore one.
   - Above the table there is a **Show AV positions** checkbox: off by default when the folder ignores AV, on otherwise. It only shows or hides AV rows in the table (AV rows in the proposed table come from Planning Center and are read-only); it never changes the folder setting or the build. When AV is hidden it says "AV positions hidden for this folder."
 

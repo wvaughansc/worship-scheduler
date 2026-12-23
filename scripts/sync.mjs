@@ -1,16 +1,20 @@
 // Sync Planning Center (read-only) into Supabase for the worship scheduler.
 //
-//   node scripts/sync.mjs [--month YYYY-MM] [--folder <service type id or name>] [--dry-run]
+//   node scripts/sync.mjs [--month YYYY-MM] [--folder <service type id or name>] [--dry-run] [--build]
 //
 // - Lists service types -> service_types (folders). New rows start disabled unless
 //   they match the Greer adult service.
 // - Snapshots all Planning Center people -> pco_people (for the rules search box).
 // - For each target folder: team roster, rules (seeds Greer rules or empty rules if
-//   none), plans + blockouts + other assignments, builds the month's proposal and
-//   upserts it into schedules. Never writes to Planning Center.
+//   none), plans + blockouts + other assignments, and saves the month's plans to
+//   schedule_plans. Never writes to Planning Center.
+// - A normal run does NOT build proposals. It builds and upserts the month's
+//   proposal into schedules only when asked: --build or BUILD=true (the Run
+//   button dispatches the workflow with build: true).
 import fs from 'fs';
 import path from 'path';
 import { PcoClient } from './pco.mjs';
+import { syncBuildMode } from './sync-mode.mjs';
 import { buildProposal } from '../engine/engine.js';
 import { computeFolderAssignments } from '../engine/folders.js';
 import { buildFolderTree } from '../engine/campus.js';
@@ -118,6 +122,7 @@ async function main() {
   parseMonth(month);
   const folderArg = (argValue('--folder') || process.env.FOLDER || '').trim();
   const dryRun = process.argv.includes('--dry-run');
+  const build = syncBuildMode(process.argv.slice(2), process.env);
   const outDir = argValue('--out', 'out');
 
   const pco = new PcoClient({
@@ -134,7 +139,7 @@ async function main() {
   const nextBoundary = `${next}-10`;
   const windowStart = prevRange.start;
 
-  console.log(`Planning month: ${month} (${dryRun ? 'dry run' : 'writing to Supabase'})`);
+  console.log(`Planning month: ${month} (${dryRun ? 'dry run' : 'writing to Supabase'}); ${build ? 'building proposals' : 'refresh only, no proposals'}`);
 
   // 1. Service types (folders) and their Planning Center folder tree.
   const [rawTypes, rawFolders, rawCampuses] = await Promise.all([
@@ -228,7 +233,7 @@ async function main() {
     console.log('No folders to build. Enable folders in the app (Access tab) or pass --folder.');
     return;
   }
-  console.log(`Folders to build: ${targets.map((f) => `${f.name} (${f.id})`).join(', ')}`);
+  console.log(`Folders to refresh: ${targets.map((f) => `${f.name} (${f.id})`).join(', ')}`);
 
   // 2. All Planning Center people (for the rules search box and name resolution)
   const allPeople = await pco.allPeople();
@@ -430,7 +435,13 @@ async function main() {
       }
     }
 
-    // 7. Build the proposal.
+    // 7. Build the proposal only when asked. A normal run refreshes Planning
+    // Center data and schedule_plans only; it never replaces a saved proposal.
+    if (!build) {
+      console.log('Skipped proposal: this run only refreshed Planning Center data and schedule_plans.');
+      results.push({ folder: folder.name, folderId: serviceTypeId, month, built: false });
+      continue;
+    }
     const proposal = buildProposal({
       month,
       folder: { id: serviceTypeId, name: folder.name, ignore_av: !!folder.ignore_av },
@@ -469,12 +480,13 @@ async function main() {
       const safe = String(folder.name || serviceTypeId).replace(/[^a-z0-9]+/gi, '-').toLowerCase();
       fs.writeFileSync(path.join(outDir, `${safe}-${month}.json`), JSON.stringify({ folder, month, proposal }, null, 2));
     }
-    results.push({ folder: folder.name, folderId: serviceTypeId, month, rows: targetRowCount, summary: proposal.summary });
+    results.push({ folder: folder.name, folderId: serviceTypeId, month, built: true, rows: targetRowCount, summary: proposal.summary });
   }
 
   console.log('\nDone.');
   for (const r of results) {
-    console.log(`  ${r.folder} ${r.month}: ${r.rows} rows, ${r.summary.critical} critical / ${r.summary.attention} attention`);
+    if (!r.built) console.log(`  ${r.folder} ${r.month}: refreshed only (no proposal written)`);
+    else console.log(`  ${r.folder} ${r.month}: ${r.rows} rows, ${r.summary.critical} critical / ${r.summary.attention} attention`);
   }
 }
 

@@ -14,6 +14,7 @@ export const RUN_FAILED_MESSAGE = 'Could not build the schedule. Try again in a 
 export const RUN_FORBIDDEN_MESSAGE = 'Only an editor for this folder can build the schedule.';
 export const PCO_NOTE = 'Existing plan in Planning Center';
 export const AV_HIDDEN_NOTE = 'AV positions hidden for this folder.';
+export const NOT_REFRESHED_NOTE = 'This month has not been refreshed from Planning Center recently.';
 
 function cleanStatus(raw) {
   const s = String(raw || '').trim().toLowerCase();
@@ -126,11 +127,16 @@ export function plansForDisplay(plans, options = {}) {
 // - No proposal yet: the same box is titled "In Planning Center", with a short
 //   note. When the month has no Planning Center plans, noPlans is true and the
 //   "Create plans in Planning Center first" message stays inside the box.
-export function scheduleBoxState({ hasProposal, planCount } = {}) {
+// - synced is false when schedule_plans has no row for this folder and month
+//   (the month was never refreshed from Planning Center). A small hint asks
+//   the leader to refresh it.
+export function scheduleBoxState({ hasProposal, planCount, synced = true } = {}) {
+  const refreshNote = synced ? '' : NOT_REFRESHED_NOTE;
   if (hasProposal) {
     return {
       title: 'Proposed Schedule',
       note: '',
+      refreshNote,
       showSwitch: true,
       defaultMode: 'proposed',
       noPlans: false,
@@ -140,6 +146,7 @@ export function scheduleBoxState({ hasProposal, planCount } = {}) {
   return {
     title: 'In Planning Center',
     note: PCO_NOTE,
+    refreshNote,
     showSwitch: false,
     defaultMode: 'pco',
     noPlans: count === 0,

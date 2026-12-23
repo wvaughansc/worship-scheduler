@@ -151,7 +151,7 @@ Deno.serve(async (req: Request) => {
       {
         method: 'POST',
         headers: ghHeaders,
-        body: JSON.stringify({ ref: 'main', inputs: { month, folder: folderId } }),
+        body: JSON.stringify({ ref: 'main', inputs: { month, folder: folderId, build: 'true' } }),
       }
     );
     if (!dispatch.ok) return fail(FAILED);
