@@ -1,0 +1,11 @@
+{
+  "name": "worship-scheduler",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Multi-campus worship scheduling app for Grace Church (Greer, SC). Read-only Planning Center proposals, per-folder rules, Supabase-backed access.",
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "sync": "node scripts/sync.mjs"
+  }
+}
