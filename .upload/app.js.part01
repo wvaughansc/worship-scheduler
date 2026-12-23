@@ -1,0 +1,253 @@
+// Grace Church Worship Scheduler - browser app (static page, no build step).
+// Reads schedules, rules, roster and allowlist from Supabase after Google
+// sign-in. All access checks are enforced by Supabase row level security.
+
+import { CONFIG } from './config.js';
+import { SupabaseClient } from './supabase.js';
+import {
+  hydrateContext,
+  checkSchedule,
+  scheduleToText,
+} from '../engine/engine.js';
+import { localTime, monthLabel, parseMonth } from '../engine/dates.js';
+import {
+  FREQUENCIES,
+  PAIR_RULES,
+  POSITION_RULES,
+  REPLACEMENT_WHEN,
+  PREFERENCE_CHOICES,
+  DEFAULT_FREQUENCY,
+  frequencyLabel,
+  pairRuleLabel,
+  positionRuleLabel,
+} from '../engine/rules-format.js';
+import {
+  emptyRules,
+  validateRules,
+  diffRules,
+} from '../engine/rules.js';
+import { buildAiPrompt } from '../engine/ai-prompt.js';
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+const esc = (s) =>
+  String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const enc = (s) => encodeURIComponent(String(s));
+const clone = (o) => (o == null ? o : JSON.parse(JSON.stringify(o)));
+const uniq = (list) => {
+  const out = [];
+  for (const x of list) if (x && !out.includes(x)) out.push(x);
+  return out;
+};
+
+const state = {
+  api: null,
+  email: '',
+  allow: null,
+  allFolders: [],
+  folder: null,
+  month: '',
+  tab: 'schedule',
+  shellBound: false,
+  sched: null,
+  rulesView: null,
+  history: null,
+  access: null,
+  pcoPeople: null,
+};
+
+let toastTimer = null;
+function toast(msg, kind = '') {
+  const el = $('#toast');
+  el.textContent = msg;
+  el.className = 'toast' + (kind === 'bad' ? ' bad' : '');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.add('hidden'), 4200);
+}
+
+function gate(html) {
+  $('#gateCard').innerHTML = html;
+  $('#gate').classList.remove('hidden');
+  $('#app').classList.add('hidden');
+}
+function showApp() {
+  $('#gate').classList.add('hidden');
+  $('#app').classList.remove('hidden');
+}
+function wireGate() {
+  const si = $('#gateSignIn');
+  if (si) si.onclick = () => state.api.signInWithGoogle();
+  const so = $('#gateSignOut');
+  if (so) so.onclick = async () => { await state.api.signOut(); location.reload(); };
+  const rt = $('#gateRetry');
+  if (rt) rt.onclick = () => location.reload();
+}
+function signInHtml(errorMsg) {
+  return `
+    <h1>Grace Church Worship Scheduler</h1>
+    <p>Sign in with your Google account. Access is limited to leaders on the allowlist.</p>
+    <div class="g-actions"><button class="btn" id="gateSignIn" type="button">Sign in with Google</button></div>
+    ${errorMsg ? `<div class="err" role="alert">${esc(errorMsg)}</div>` : ''}`;
+}
+function notAllowedHtml() {
+  return `
+    <h1>Not on the allowlist</h1>
+    <p>This Google account (<strong>${esc(state.email)}</strong>) is not allowed to see any folders yet. Ask Will Vaughan to add your email to the allowlist and give you a folder.</p>
+    <div class="g-actions"><button class="btn secondary" id="gateSignOut" type="button">Sign out</button></div>`;
+}
+function setupHtml() {
+  return `
+    <h1>Setup needed</h1>
+    <div class="setup">
+      <p>This page has no Supabase settings yet. Open <code>js/config.js</code> in the repository and fill in <code>SUPABASE_URL</code> and <code>SUPABASE_ANON_KEY</code>.</p>
+      <p>Then run <code>sql/schema.sql</code> in the Supabase SQL Editor and follow <code>SETUP.md</code> for Google sign-in.</p>
+    </div>`;
+}
+
+function currentMonth() {
+  const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit' }).formatToParts(new Date());
+  return `${parts.find((p) => p.type === 'year').value}-${parts.find((p) => p.type === 'month').value}`;
+}
+
+// ---------- Access helpers ----------
+
+function allowedFolders() {
+  if (!state.allow) return [];
+  const all = state.allFolders || [];
+  return state.allow.is_admin ? all : all.filter((f) => (state.allow.folders || []).includes(f.id));
+}
+function homeFolderId() {
+  const allowed = allowedFolders();
+  if (!allowed.length) return '';
+  const home = state.allow && state.allow.home_folder;
+  if (home && allowed.some((f) => f.id === home)) return home;
+  const enabled = allowed.find((f) => f.enabled);
+  return (enabled || allowed[0]).id;
+}
+function visibleFolders() {
+  const allowed = allowedFolders();
+  return allowed.filter((f) => f.enabled || f.id === homeFolderId() || (state.folder && f.id === state.folder.id));
+}
+function canEdit() {
+  if (!state.allow || !state.folder) return false;
+  if (state.allow.role !== 'editor') return false;
+  return state.allow.is_admin || state.folder.id === homeFolderId();
+}
+
+// ---------- Shell ----------
+
+function renderHeader() {
+  const folders = visibleFolders();
+  const sel = $('#folderSelect');
+  sel.innerHTML = folders
+    .map((f) => `<option value="${esc(f.id)}" ${state.folder && f.id === state.folder.id ? 'selected' : ''}>${esc(f.name)}${f.enabled ? '' : ' (not enabled)'}</option>`)
+    .join('');
+  $('#monthInput').value = state.month;
+  const home = homeFolderId();
+  const roleText = state.allow.role === 'editor' ? 'editor' : 'viewer';
+  const folderNote = state.folder
+    ? state.folder.id === home || state.allow.is_admin
+      ? canEdit() ? 'can edit' : 'read-only'
+      : 'read-only (viewing another folder)'
+    : '';
+  $('#userLine').textContent = `${state.email} · ${roleText}${state.allow.is_admin ? ' · admin' : ''}${folderNote ? ' · ' + folderNote : ''}`;
+  $('#accessTab').classList.toggle('hidden', !state.allow.is_admin);
+}
+
+function initShell() {
+  if (!state.shellBound) {
+    state.shellBound = true;
+    $('#folderSelect').addEventListener('change', async (e) => {
+      const f = allowedFolders().find((x) => x.id === e.target.value);
+      if (!f) return;
+      state.folder = f;
+      renderHeader();
+      await showTab();
+    });
+    $('#monthInput').addEventListener('change', async (e) => {
+      const v = e.target.value;
+      if (!/^\d{4}-\d{2}$/.test(v)) return;
+      state.month = v;
+      await showTab();
+    });
+    $('#tabs').addEventListener('click', async (e) => {
+      const btn = e.target.closest('[data-tab]');
+      if (!btn) return;
+      state.tab = btn.dataset.tab;
+      await showTab();
+    });
+    $('#signOutBtn').addEventListener('click', async () => {
+      await state.api.signOut();
+      location.reload();
+    });
+    const main = $('#main');
+    main.addEventListener('click', onClick);
+    main.addEventListener('change', onChange);
+    main.addEventListener('input', onInput);
+  }
+  renderHeader();
+}
+
+async function showTab() {
+  if (!state.allow || !state.folder) return;
+  if (!['schedule', 'rules', 'history', 'access'].includes(state.tab)) state.tab = 'schedule';
+  if (state.tab === 'access' && !state.allow.is_admin) state.tab = 'schedule';
+  $$('#tabs .tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === state.tab));
+  renderHeader();
+  try {
+    if (state.tab === 'schedule') await loadSchedule();
+    else if (state.tab === 'rules') await loadRules();
+    else if (state.tab === 'history') await loadHistory();
+    else if (state.tab === 'access') await loadAccess();
+  } catch (err) {
+    $('#main').innerHTML = errorCard(err);
+  }
+}
+
+function errorCard(err) {
+  return `<div class="card"><div class="banner bad">${esc(err && err.message ? err.message : String(err))}</div></div>`;
+}
+function readOnlyBanner() {
+  if (canEdit()) return '';
+  return `<div class="banner info">You are viewing <strong>${esc(state.folder.name)}</strong> read-only. ${state.allow && state.allow.role === 'editor' ? 'Your home folder is editable; switch to it to make changes.' : 'Your allowlist role is viewer.'}</div>`;
+}
+
+// ---------- Schedule tab ----------
+
+const SCHED_EMPTY = () => ({ row: null, rulesRow: null, folder: state.folder });
+
+async function loadSchedule() {
+  const folder = state.folder;
+  const month = state.month;
+  $('#main').innerHTML = '<div class="card"><p class="muted">Loading schedule…</p></div>';
+  const [schedRows, ruleRows, folderRows] = await Promise.all([
+    state.api.select('schedules', `folder_id=eq.${enc(folder.id)}&month=eq.${enc(month)}&select=*`),
+    state.api.select('rules', `folder_id=eq.${enc(folder.id)}&select=*`),
+    state.api.select('service_types', `id=eq.${enc(folder.id)}&select=*`),
+  ]);
+  if (folderRows && folderRows[0]) Object.assign(folder, folderRows[0]);
+  const row = schedRows && schedRows[0] ? schedRows[0] : null;
+  const rulesRow = ruleRows && ruleRows[0] ? ruleRows[0] : null;
+  if (!row) {
+    state.sched = SCHED_EMPTY();
+    renderSchedule();
+    return;
+  }
+  const data = row.data || {};
+  const rules = rulesRow ? rulesRow.rules : data.rules || emptyRules(folder, { positions: folder.positions || [] });
+  const ctx = hydrateContext(data, rules);
+  const schedule = clone(row.manual_edits || data.schedule || {});
+  const checked = checkSchedule(schedule, ctx);
+  state.sched = { row, rulesRow, folder, data, rules, ctx, schedule, checked, dirty: false };
+  renderSchedule();
+}
+
+function candidateNamesFor(ctx, pos, current) {
+  const names = (ctx.people || []).filter((n) => (ctx.personPositions?.[n] || []).includes(pos));
+  if (current && !names.includes(current)) names.push(current);
+  names.sort((a, b) => a.localeCompare(b));
+  return names;
+}
+
+function scheduleTableHtml(s) {
+  const { data, ctx, schedule } = s;
