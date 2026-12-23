@@ -28,6 +28,16 @@ import {
   migrateRules,
 } from '../engine/rules.js';
 import { buildCampusTree, campusSelectionState, toggleCampusSelection } from '../engine/campus.js';
+import {
+  NO_PLANS_MESSAGE,
+  RUN_FAILED_MESSAGE,
+  RUN_FORBIDDEN_MESSAGE,
+  plansForDisplay,
+  plansFromProposal,
+  canRunBuild,
+  runGuard,
+  runStateView,
+} from '../engine/schedule-view.js';
 import { buildAiPrompt } from '../engine/ai-prompt.js';
 import { teamPeople, splitRulePeople, searchPeople, teamNote } from '../engine/rules-view.js';
 
@@ -57,6 +67,10 @@ const state = {
   history: null,
   access: null,
   pcoPeople: null,
+  planMonth: null,
+  scheduleHistory: [],
+  run: null,
+  runToken: 0,
 };
 
 let toastTimer = null;
@@ -102,8 +116,7 @@ function setupHtml() {
   return `
     <h1>Setup needed</h1>
     <div class="setup">
-      <p>This page has no Supabase settings yet. Open <code>js/config.js</code> in the repository and fill in <code>SUPABASE_URL</code> and <code>SUPABASE_ANON_KEY</code>.</p>
-      <p>Then run <code>sql/schema.sql</code> in the Supabase SQL Editor and follow <code>SETUP.md</code> for Google sign-in.</p>
+      <p>This page is not set up yet. Ask your admin to finish setup.</p>
     </div>`;
 }
 
@@ -148,7 +161,6 @@ function renderHeader() {
       .map((f) => `<option value="${esc(f.id)}" ${state.folder && f.id === state.folder.id ? 'selected' : ''}>${esc(f.name)}${f.enabled ? '' : ' (not enabled)'}</option>`)
       .join('')}</optgroup>`)
     .join('');
-  $('#monthInput').value = state.month;
   const home = homeFolderId();
   const roleText = state.allow.role === 'editor' ? 'editor' : 'viewer';
   const folderNote = state.folder
@@ -168,12 +180,6 @@ function initShell() {
       if (!f) return;
       state.folder = f;
       renderHeader();
-      await showTab();
-    });
-    $('#monthInput').addEventListener('change', async (e) => {
-      const v = e.target.value;
-      if (!/^\d{4}-\d{2}$/.test(v)) return;
-      state.month = v;
       await showTab();
     });
     $('#tabs').addEventListener('click', async (e) => {
@@ -210,8 +216,8 @@ async function showTab() {
   }
 }
 
-function errorCard(err) {
-  return `<div class="card"><div class="banner bad">${esc(err && err.message ? err.message : String(err))}</div></div>`;
+function errorCard() {
+  return '<div class="card"><div class="banner bad">Could not load this page. Try again in a minute.</div></div>';
 }
 function readOnlyBanner() {
   if (canEdit()) return '';
@@ -226,16 +232,23 @@ async function loadSchedule() {
   const folder = state.folder;
   const month = state.month;
   $('#main').innerHTML = '<div class="card"><p class="muted">Loading schedule…</p></div>';
-  const [schedRows, ruleRows, folderRows] = await Promise.all([
+  const [schedRows, ruleRows, folderRows, planRows, historyRows] = await Promise.all([
     state.api.select('schedules', `folder_id=eq.${enc(folder.id)}&month=eq.${enc(month)}&select=*`),
     state.api.select('rules', `folder_id=eq.${enc(folder.id)}&select=*`),
     state.api.select('service_types', `id=eq.${enc(folder.id)}&select=*`),
+    state.api.select('schedule_plans', `folder_id=eq.${enc(folder.id)}&month=eq.${enc(month)}&select=*`).catch(() => []),
+    state.api.select('schedule_history', `folder_id=eq.${enc(folder.id)}&month=eq.${enc(month)}&select=*&order=saved_at.desc,id.desc&limit=10`).catch(() => []),
   ]);
   if (folderRows && folderRows[0]) Object.assign(folder, folderRows[0]);
   const row = schedRows && schedRows[0] ? schedRows[0] : null;
   const rulesRow = ruleRows && ruleRows[0] ? ruleRows[0] : null;
+  const planMonth = planRows && planRows[0] ? planRows[0] : null;
+  state.planMonth = planMonth;
+  state.scheduleHistory = historyRows || [];
+  const runKey = `${folder.id}|${month}`;
+  if (state.run && state.run.key !== runKey && state.run.phase === 'building') state.runToken = (state.runToken || 0) + 1;
   if (!row) {
-    state.sched = SCHED_EMPTY();
+    state.sched = { ...SCHED_EMPTY(), planMonth, scheduleHistory: state.scheduleHistory };
     renderSchedule();
     return;
   }
@@ -244,7 +257,7 @@ async function loadSchedule() {
   const ctx = hydrateContext(data, rules);
   const schedule = clone(row.manual_edits || data.schedule || {});
   const checked = checkSchedule(schedule, ctx);
-  state.sched = { row, rulesRow, folder, data, rules, ctx, schedule, checked, dirty: false };
+  state.sched = { row, rulesRow, folder, data, rules, ctx, schedule, checked, dirty: false, planMonth, scheduleHistory: state.scheduleHistory };
   renderSchedule();
 }
 
@@ -337,47 +350,103 @@ function recommendationHtml(s) {
   return html;
 }
 
+function scheduleControlsHtml() {
+  const editable = canEdit();
+  const busy = !!(state.run && state.run.phase === 'building' && state.run.key === `${state.folder.id}|${state.month}`);
+  return `<section class="card">
+      <h2>${esc(state.folder.name)} — ${esc(monthLabel(state.month))}</h2>
+      <div class="toolbar sched-controls">
+        <label class="picker"><span>Month</span><input type="month" id="monthInput" value="${esc(state.month)}" data-change="schedule-month" aria-label="Month"></label>
+        ${editable ? `<button class="btn" type="button" id="runBtn" data-action="run-schedule" ${busy ? 'disabled' : ''}>${busy ? 'Building…' : 'Run'}</button>` : ''}
+        <span class="run-status" id="runStatus" role="status"></span>
+      </div>
+      <p class="hint" style="margin:0">${editable
+        ? 'Press Run to build a fresh proposal from current Planning Center plans, blockouts, other assignments and this folder\'s rules. A run replaces the proposal; saved changes are kept under Previous versions.'
+        : 'A leader with edit access for this folder can build a new proposal.'}</p>
+    </section>`;
+}
+
+function inPlanningCenterHtml(plans) {
+  const list = plansForDisplay(plans, { positionOrder: state.folder.positions || [] });
+  let html = `<section class="card">
+    <h2>In Planning Center</h2>
+    <p class="hint">This is what Planning Center already has for this month. It is read-only. Compare it with the proposal below.</p>`;
+  if (!list.length) {
+    html += `<div class="banner info">${esc(NO_PLANS_MESSAGE)}</div></section>`;
+    return html;
+  }
+  html += '<div class="table-wrap"><table class="plain pc-table"><thead><tr><th>Plan</th><th>Who is scheduled</th></tr></thead><tbody>';
+  for (const plan of list) {
+    const times = (plan.times || []).map((t) => localTime(t.startsAt || t.starts_at)).filter(Boolean).join(' & ');
+    html += `<tr><td class="pc-plan"><div class="row-date">${esc(plan.label)}</div>${plan.title ? `<div class="row-title">${esc(plan.title)}</div>` : ''}${times ? `<div class="row-times">${esc(times)}</div>` : ''}</td><td>`;
+    if (plan.empty) {
+      html += '<span class="muted">No one is scheduled yet.</span>';
+    } else {
+      for (const sec of plan.sections) {
+        html += `<div class="pc-sec"><span class="pc-pos">${esc(sec.position)}:</span> ${sec.people.map((p) => `${esc(p.name)}${p.status === 'unconfirmed' ? ' <span class="muted small">(not confirmed)</span>' : ''}`).join(', ')}</div>`;
+      }
+    }
+    html += '</td></tr>';
+  }
+  html += '</tbody></table></div></section>';
+  return html;
+}
+
+function previousVersionsHtml() {
+  const rows = state.scheduleHistory || [];
+  if (!rows.length) return '';
+  const editable = canEdit();
+  let html = `<section class="card"><h2>Previous versions</h2>
+    <p class="hint">The last 10 proposals for this month are kept here when a new one replaces them. Restoring a version keeps the current one in this list too.</p>
+    <div class="table-wrap"><table class="plain"><thead><tr><th>Kept</th><th>Proposal built</th><th>Notes</th><th></th></tr></thead><tbody>`;
+  for (const h of rows) {
+    const saved = h.saved_at ? new Date(h.saved_at).toLocaleString('en-US', { timeZone: 'America/New_York' }) : '';
+    const gen = h.generated_at ? new Date(h.generated_at).toLocaleString('en-US', { timeZone: 'America/New_York' }) : '';
+    const kind = h.manual_edits != null ? 'included saved changes' : 'generated proposal';
+    html += `<tr><td class="small muted">${esc(saved)}</td><td class="small muted">${esc(gen)}</td><td class="small">${esc(kind)}</td><td>${editable ? `<button class="btn small secondary" type="button" data-action="restore-schedule-version" data-id="${esc(h.id)}">Restore</button>` : ''}</td></tr>`;
+  }
+  html += '</tbody></table></div></section>';
+  return html;
+}
+
 function renderSchedule() {
-  const s = state.sched;
+  const s = state.sched || {};
   const folder = state.folder;
   const month = state.month;
-  if (!s || !s.row) {
-    $('#main').innerHTML = `
-      ${readOnlyBanner()}
-      <div class="card">
-        <h2>No proposal yet for ${esc(folder.name)} — ${esc(monthLabel(month))}</h2>
-        <p class="hint">Proposals are built by the GitHub Action from Planning Center plans, blockouts and other-service assignments. This page only reads them.</p>
-        <p>Run <strong>Actions → Worship schedule → Run workflow</strong> in the <code>worship-scheduler</code> repository with month <code>${esc(month)}</code> and folder <code>${esc(folder.name)}</code>. If Planning Center has no plans for this month yet, create the plans in Planning Center first.</p>
+  const data = s.data || null;
+  const planSource = s.planMonth && Array.isArray(s.planMonth.plans)
+    ? s.planMonth.plans
+    : (data && data.rows ? plansFromProposal(data) : []);
+  let html = readOnlyBanner();
+  html += scheduleControlsHtml();
+  html += inPlanningCenterHtml(planSource);
+  if (!s.row) {
+    html += `<section class="card">
+        <h2>Proposed Schedule</h2>
+        <div class="banner info">No proposal yet for ${esc(folder.name)} — ${esc(monthLabel(month))}. ${canEdit() ? 'Press Run to build one from current Planning Center data and rules.' : 'A leader with edit access can build one.'}</div>
         <div class="toolbar"><button class="btn secondary" type="button" data-action="go-rules">Open rules for this folder</button></div>
-      </div>`;
+      </section>
+      ${previousVersionsHtml()}`;
+    $('#main').innerHTML = html;
+    updateRunUi();
     return;
   }
-  const data = s.data || {};
   const summary = s.checked ? s.checked.summary : data.summary || { critical: 0, attention: 0, notes: 0 };
   const generated = s.row.generated_at ? new Date(s.row.generated_at).toLocaleString('en-US', { timeZone: 'America/New_York' }) : '';
   const emptyNoPlans = data.emptyReason === 'no_plans' || !(data.rows || []).length;
+  const editable = canEdit();
 
-  let html = readOnlyBanner();
-  html += `
-    <section class="card">
-      <h2>${esc(folder.name)} — ${esc(data.monthLabel || monthLabel(month))}</h2>
-      <p class="hint" style="margin:0">Proposal generated ${esc(generated)}${s.rulesRow ? ` · rules version ${s.rulesRow.version}` : ''}. Planning Center entries for this month are kept and open slots are filled around them. Nothing is ever written to Planning Center.</p>
-    </section>`;
-
+  html += `<section class="card">
+      <h2>Proposed Schedule</h2>
+      <p class="hint" style="margin:0 0 8px">Proposal built ${esc(generated)}${s.rulesRow ? ` · rules version ${s.rulesRow.version}` : ''}. Planning Center entries for this month are kept and open slots are filled around them. Nothing is ever written to Planning Center.</p>`;
   if (emptyNoPlans) {
-    const points = (data.recommendation && data.recommendation.points) || [
-      `Planning Center has no plans in ${folder.name} for ${monthLabel(month)}. Create the plans in Planning Center first, then run this folder again.`,
-    ];
-    html += `<div class="banner warn"><strong>No plans in Planning Center yet.</strong><ul class="viol" style="margin-top:6px">${points.map((p) => `<li>${esc(p)}</li>`).join('')}</ul></div>`;
+    html += `<div class="banner warn"><strong>No proposal rows yet.</strong> ${esc(NO_PLANS_MESSAGE)}</div></section>${previousVersionsHtml()}`;
     $('#main').innerHTML = html;
+    updateRunUi();
     return;
   }
 
-  const editable = canEdit();
-  html += `
-    <div id="bannerBox">${bannerForSummary(summary)}</div>
-    <section class="card">
-      <h2>A. Proposed Schedule</h2>
+  html += `<div id="bannerBox">${bannerForSummary(summary)}</div>
       <p class="hint">Each column is one plan in Planning Center, in date order. Dropdown changes re-check the rules and workload live. Blank = unfilled. Changes are saved only when you press Save changes.</p>
       <div class="toolbar">
         ${editable ? '<button class="btn" type="button" data-action="save-schedule">Save changes</button>' : ''}
@@ -393,23 +462,120 @@ function renderSchedule() {
     </section>
 
     <section class="card">
-      <h2>C. Rule Violations &amp; Exceptions</h2>
+      <h2>Rule Violations &amp; Exceptions</h2>
       <div id="violationsBox">${violationsHtml(s.checked)}</div>
     </section>
 
     <section class="card">
-      <h2>B. Workload Summary</h2>
+      <h2>Workload Summary</h2>
       <p class="hint">Proposed = assignment slots this month. Services = services served (a person in two slots one service counts once). Previous month comes from this folder's plans in Planning Center.</p>
       <div id="workloadBox">${workloadHtml(s.checked)}</div>
     </section>
 
     <section class="card">
-      <h2>D. Final Recommendation</h2>
+      <h2>Final Recommendation</h2>
       <div id="recommendationBox">${recommendationHtml(s)}</div>
     </section>
-
+    ${previousVersionsHtml()}
     <footer class="page-foot">Read-only toward Planning Center. Enter the final schedule in Planning Center by hand.</footer>`;
   $('#main').innerHTML = html;
+  updateRunUi();
+}
+
+function updateRunUi() {
+  const box = $('#runStatus');
+  const btn = $('#runBtn');
+  if (!box && !btn) return;
+  const run = state.run && state.run.key === `${state.folder.id}|${state.month}` ? state.run : null;
+  if (!run) {
+    if (box) box.innerHTML = '';
+    if (btn) { btn.disabled = false; btn.textContent = 'Run'; }
+    return;
+  }
+  const cls = run.phase === 'error' ? 'err-text' : run.phase === 'done' ? 'ok-text' : 'muted';
+  if (box) box.innerHTML = `<span class="${cls}">${esc(run.message || '')}</span>`;
+  if (btn) {
+    const busy = run.phase === 'building';
+    btn.disabled = busy;
+    btn.textContent = busy ? 'Building…' : 'Run';
+  }
+}
+
+async function callRunFunction(payload) {
+  try {
+    await state.api.ensureSession();
+  } catch (e) {}
+  const token = (state.api.session && state.api.session.access_token) || '';
+  let res;
+  try {
+    res = await fetch(`${CONFIG.SUPABASE_URL}/functions/v1/run-schedule`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        apikey: CONFIG.SUPABASE_ANON_KEY,
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(payload),
+    });
+  } catch (e) {
+    return { ok: false, not_set_up: true };
+  }
+  if (res.status === 404) return { ok: false, not_set_up: true };
+  let data = null;
+  try {
+    data = await res.json();
+  } catch (e) {
+    data = null;
+  }
+  if (!data || typeof data !== 'object') return { ok: false };
+  return data;
+}
+
+async function startRun() {
+  const key = `${state.folder.id}|${state.month}`;
+  const token = (state.runToken || 0) + 1;
+  state.runToken = token;
+  state.run = { key, phase: 'building', message: 'Building…', runId: null };
+  updateRunUi();
+  const resp = await callRunFunction({ action: 'run', folderId: state.folder.id, month: state.month });
+  if (state.runToken !== token) return;
+  const view = runStateView(resp.ok ? { ...resp, state: resp.state || (resp.runId ? 'queued' : '') } : resp);
+  if (view.phase !== 'building') {
+    state.run = { key, phase: view.phase, message: view.message, runId: resp.runId || null };
+    updateRunUi();
+    return;
+  }
+  state.run = { key, phase: 'building', message: view.message, runId: resp.runId || null };
+  updateRunUi();
+  if (state.run.runId) pollRun(token, key, state.run.runId);
+}
+
+async function pollRun(token, key, runId) {
+  const started = Date.now();
+  while (state.runToken === token && Date.now() - started < 20 * 60 * 1000) {
+    await new Promise((r) => setTimeout(r, 3000));
+    if (state.runToken !== token) return;
+    const resp = await callRunFunction({ action: 'status', runId });
+    if (state.runToken !== token) return;
+    const view = runStateView(resp);
+    if (view.phase === 'building') {
+      state.run = { ...(state.run || {}), key, phase: 'building', message: view.message, runId };
+      updateRunUi();
+      continue;
+    }
+    if (view.phase === 'done') {
+      state.run = { key, phase: 'done', message: view.message || 'Schedule built.', runId };
+      if (key === `${state.folder.id}|${state.month}`) await loadSchedule();
+      return;
+    }
+    state.run = { key, phase: 'error', message: view.message || RUN_FAILED_MESSAGE, runId };
+    updateRunUi();
+    return;
+  }
+  if (state.runToken === token) {
+    state.run = { ...(state.run || {}), key, phase: 'error', message: 'The build is taking too long. Try again in a few minutes.', runId };
+    updateRunUi();
+  }
 }
 
 function bannerForSummary(summary) {
@@ -687,12 +853,12 @@ function renderRules() {
         <table class="rules-table">
           <thead><tr><th>Person</th><th>How often</th><th>Max per month</th><th>Schedule first</th><th>Exempt from rest rules</th><th>Default position</th><th>Can't share a Sunday with</th><th>Ignore other assignments</th><th>Note</th></tr></thead>
           <tbody>
-            ${team.length ? team.map((name) => personRowHtml(name)).join('') : '<tr><td colspan="9" class="muted">No one is on this folder\'s team in Planning Center yet. Add people to the team in Planning Center, then run the schedule sync.</td></tr>'}
+            ${team.length ? team.map((name) => personRowHtml(name)).join('') : '<tr><td colspan="9" class="muted">No one is on this folder\'s team in Planning Center yet. Add people to the team in Planning Center, then build the schedule again.</td></tr>'}
           </tbody>
         </table>
       </div>
       <h3>Add a person from Planning Center</h3>
-      <p class="hint">Search the team and everyone else in Planning Center. A person outside the team does not get a row here. Add them to the team in Planning Center, then run the schedule sync, and they get a row.</p>
+      <p class="hint">Search the team and everyone else in Planning Center. A person outside the team does not get a row here. Add them to the team in Planning Center, then build the schedule again, and they get a row.</p>
       <div class="search-box">
         <input type="text" id="personSearch" data-input="person-search" value="${esc(rv.searchQuery)}" placeholder="Search Planning Center people by name" ${dis}>
       </div>
@@ -933,7 +1099,7 @@ function renderAccess() {
   const folders = state.allFolders || [];
   const tree = buildCampusTree(folders);
   let html = `<section class="card"><h2>Folders (Planning Center service types)</h2>
-    <p class="hint">Each service type is a schedulable folder, grouped by campus. Turned-on folders are built by the monthly GitHub Action and appear in the folder dropdown. The roster and positions are refreshed by the Action. The campus comes from the service type name prefix until you set a campus here; that value overrides the name.</p>
+    <p class="hint">Each service type is a schedulable folder, grouped by campus. Turned-on folders appear in the folder dropdown. The roster and positions refresh when a schedule is built. The campus comes from the service type name prefix until you set a campus here; that value overrides the name.</p>
     <div class="table-wrap"><table class="plain"><thead><tr><th>On</th><th>Folder</th><th>Campus</th><th>Service type id</th><th>Positions found</th><th>Roster</th><th>Last synced</th></tr></thead><tbody>`;
   for (const group of tree) {
     html += `<tr class="campus-head"><td colspan="7"><strong>${esc(group.campus)}</strong> <span class="muted small">${group.folders.length} folder${group.folders.length === 1 ? '' : 's'}</span></td></tr>`;
@@ -950,7 +1116,7 @@ function renderAccess() {
       </tr>`;
     }
   }
-  if (!folders.length) html += '<tr><td colspan="7" class="muted">No folders yet. Run the GitHub Action once to pull service types from Planning Center.</td></tr>';
+  if (!folders.length) html += '<tr><td colspan="7" class="muted">No folders yet. Folders are loaded from Planning Center when a schedule is built.</td></tr>';
   html += '</tbody></table></div></section>';
 
   html += `<section class="card"><h2>Allowlist</h2>
@@ -998,6 +1164,37 @@ async function onClick(e) {
   const action = el.dataset.action;
   try {
     // Schedule
+    if (action === 'run-schedule') {
+      if (!canEdit()) {
+        toast(RUN_FORBIDDEN_MESSAGE, 'bad');
+        return;
+      }
+      const key = `${state.folder.id}|${state.month}`;
+      if (state.run && state.run.phase === 'building' && state.run.key === key) return;
+      const guard = runGuard(state.sched && state.sched.row);
+      if (guard.needsConfirm && !confirm(guard.message)) return;
+      await startRun();
+      return;
+    }
+    if (action === 'restore-schedule-version') {
+      if (!canEdit()) return;
+      const id = String(el.dataset.id);
+      const h = (state.scheduleHistory || []).find((x) => String(x.id) === id);
+      if (!h) return;
+      if (!confirm('Restore this earlier proposal? The current version is kept under Previous versions.')) return;
+      await state.api.upsert('schedules', {
+        folder_id: state.folder.id,
+        month: state.month,
+        data: h.data,
+        generated_at: h.generated_at || new Date().toISOString(),
+        generated_by: h.generated_by || state.email,
+        manual_edits: h.manual_edits != null ? h.manual_edits : null,
+        updated_at: new Date().toISOString(),
+      }, 'folder_id,month');
+      await loadSchedule();
+      toast('Restored the earlier proposal.');
+      return;
+    }
     if (action === 'go-rules') {
       state.tab = 'rules';
       await showTab();
@@ -1206,7 +1403,8 @@ async function onClick(e) {
       return;
     }
   } catch (err) {
-    toast(err && err.message ? err.message : String(err), 'bad');
+    console.error(err);
+    toast('Something went wrong. Try again in a minute.', 'bad');
   }
 }
 
@@ -1215,6 +1413,19 @@ async function onChange(e) {
   const change = el.dataset.change;
   if (!change) return;
   try {
+    if (change === 'schedule-month') {
+      const v = el.value;
+      if (!/^\d{4}-\d{2}$/.test(v)) return;
+      state.month = v;
+      if (state.run && state.run.phase === 'building') {
+        state.runToken = (state.runToken || 0) + 1;
+        state.run = null;
+      }
+      renderHeader();
+      await loadSchedule();
+      return;
+    }
+
     if (change === 'slot') {
       const s = state.sched;
       if (!canEdit() || !s || !s.row) return;
@@ -1399,7 +1610,8 @@ async function onChange(e) {
       return;
     }
   } catch (err) {
-    toast(err && err.message ? err.message : String(err), 'bad');
+    console.error(err);
+    toast('Something went wrong. Try again in a minute.', 'bad');
   }
 }
 
@@ -1473,14 +1685,14 @@ async function boot() {
   state.api.loadSession();
   const authError = state.api.takeAuthError();
   if (!state.api.session) {
-    gate(signInHtml(authError));
+    gate(signInHtml(authError ? 'Could not sign in. Try again.' : ''));
     wireGate();
     return;
   }
   try {
     const session = await state.api.ensureSession();
     if (!session) {
-      gate(signInHtml('Your session expired. Sign in again.'));
+      gate(signInHtml(authError ? 'Could not sign in. Try again.' : ''));
       wireGate();
       return;
     }
@@ -1520,7 +1732,8 @@ async function boot() {
     initShell();
     await showTab();
   } catch (err) {
-    gate(`<h1>Could not open the app</h1><p>${esc(err && err.message ? err.message : String(err))}</p><div class="g-actions"><button class="btn" id="gateRetry" type="button">Try again</button></div>`);
+    console.error(err);
+    gate(`<h1>Could not open the app</h1><p>Try again in a minute.</p><div class="g-actions"><button class="btn" id="gateRetry" type="button">Try again</button></div>`);
     wireGate();
   }
 }

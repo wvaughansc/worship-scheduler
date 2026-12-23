@@ -163,6 +163,17 @@ ul.viol li { margin-bottom: 6px; font-size: 13px; }
 .copy-area { width: 100%; min-height: 130px; white-space: pre; overflow-x: auto; }
 .checkbox-line { display: flex; gap: 7px; align-items: center; font-size: 13px; }
 
+/* Schedule tab controls and the read-only Planning Center table */
+.sched-controls { align-items: flex-end; }
+.sched-controls .picker { margin: 0; }
+.run-status { margin-left: 4px; font-size: 13px; }
+.run-status .ok-text { color: #1d6b3a; }
+.run-status .err-text { color: #a12622; }
+.pc-table td { vertical-align: top; }
+.pc-plan { white-space: nowrap; }
+.pc-sec { margin-bottom: 2px; font-size: 13px; }
+.pc-pos { color: var(--navy); font-weight: 600; }
+
 /* Campus tree and campus fields */
 .campus-tree { display: flex; flex-direction: column; gap: 4px; min-width: 220px; }
 .campus-row { display: flex; gap: 6px; align-items: center; }

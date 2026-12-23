@@ -73,6 +73,59 @@ create table if not exists public.schedules (
   primary key (folder_id, month)
 );
 
+-- Planning Center plans for each folder and month, so the app can show what
+-- Planning Center already has even before a proposal is built.
+create table if not exists public.schedule_plans (
+  folder_id text not null references public.service_types(id) on delete cascade,
+  month text not null check (month ~ '^\d{4}-\d{2}$'),
+  plans jsonb not null default '[]'::jsonb,
+  synced_at timestamptz not null default now(),
+  primary key (folder_id, month)
+);
+
+-- Previous proposals per folder and month. The trigger below keeps the last 10
+-- versions whenever a proposal is replaced (a new build, a restore or reset).
+create table if not exists public.schedule_history (
+  id bigserial primary key,
+  folder_id text not null references public.service_types(id) on delete cascade,
+  month text not null,
+  data jsonb not null,
+  generated_at timestamptz,
+  generated_by text,
+  manual_edits jsonb,
+  saved_at timestamptz not null default now()
+);
+create index if not exists schedule_history_folder_idx on public.schedule_history (folder_id, month, id desc);
+
+create or replace function public.schedules_history_snapshot()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  insert into public.schedule_history (folder_id, month, data, generated_at, generated_by, manual_edits)
+  values (old.folder_id, old.month, old.data, old.generated_at, old.generated_by, old.manual_edits);
+
+  delete from public.schedule_history h
+  where h.folder_id = old.folder_id
+    and h.month = old.month
+    and h.id not in (
+      select h2.id from public.schedule_history h2
+      where h2.folder_id = old.folder_id and h2.month = old.month
+      order by h2.id desc
+      limit 10
+    );
+
+  return new;
+end;
+$$;
+
+drop trigger if exists schedules_history_snapshot on public.schedules;
+create trigger schedules_history_snapshot
+  before update on public.schedules
+  for each row execute function public.schedules_history_snapshot();
+
 -- ---------- Access helper functions ----------
 -- SECURITY DEFINER so policies can read the allowlist without recursion.
 
@@ -212,6 +265,8 @@ alter table public.pco_people enable row level security;
 alter table public.rules enable row level security;
 alter table public.rules_history enable row level security;
 alter table public.schedules enable row level security;
+alter table public.schedule_plans enable row level security;
+alter table public.schedule_history enable row level security;
 
 -- service_types
 drop policy if exists "service_types view allowed folders" on public.service_types;
@@ -291,10 +346,32 @@ drop policy if exists "schedules editor delete" on public.schedules;
 create policy "schedules editor delete" on public.schedules
   for delete to authenticated using (public.can_edit_folder(folder_id));
 
+-- schedule_plans: read for allowed folders; editors and the service role write.
+drop policy if exists "schedule_plans view allowed folders" on public.schedule_plans;
+create policy "schedule_plans view allowed folders" on public.schedule_plans
+  for select to authenticated using (public.can_view_folder(folder_id));
+
+drop policy if exists "schedule_plans editor insert" on public.schedule_plans;
+create policy "schedule_plans editor insert" on public.schedule_plans
+  for insert to authenticated with check (public.can_edit_folder(folder_id));
+
+drop policy if exists "schedule_plans editor update" on public.schedule_plans;
+create policy "schedule_plans editor update" on public.schedule_plans
+  for update to authenticated using (public.can_edit_folder(folder_id)) with check (public.can_edit_folder(folder_id));
+
+drop policy if exists "schedule_plans editor delete" on public.schedule_plans;
+create policy "schedule_plans editor delete" on public.schedule_plans
+  for delete to authenticated using (public.can_edit_folder(folder_id));
+
+-- schedule_history: read for allowed folders; written only by the trigger / service role.
+drop policy if exists "schedule_history view allowed folders" on public.schedule_history;
+create policy "schedule_history view allowed folders" on public.schedule_history
+  for select to authenticated using (public.can_view_folder(folder_id));
+
 -- ---------- Grants ----------
 
 grant usage on schema public to authenticated;
-grant select, insert, update, delete on public.service_types, public.allowlist, public.pco_people, public.rules, public.rules_history, public.schedules to authenticated;
+grant select, insert, update, delete on public.service_types, public.allowlist, public.pco_people, public.rules, public.rules_history, public.schedules, public.schedule_plans, public.schedule_history to authenticated;
 grant usage, select on all sequences in schema public to authenticated;
 
 -- ---------- First allowlist entry ----------

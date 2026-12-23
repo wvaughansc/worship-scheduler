@@ -18,7 +18,7 @@ This file lists exactly what to click. The code is already in `wvaughansc/worshi
 ## 2. Create the tables and security rules
 
 1. In the Supabase dashboard for the new project, open **SQL Editor -> New query**.
-2. Paste the entire contents of `sql/schema.sql` from this repo and click **Run**. (Upgrading an existing project: run the same file again. It is safe to run more than once and adds the `service_types.campus` column used for campus overrides.)
+2. Paste the entire contents of `sql/schema.sql` from this repo and click **Run**. (Upgrading an existing project: run the same file again. It is safe to run more than once. It adds the `service_types.campus` column for campus overrides and the `schedule_plans` and `schedule_history` tables used by the Schedule tab and the Run button, with their triggers, policies and grants.)
 3. The last statement adds the first allowlist row for `wvaughan@gracechurchsc.org` (editor, admin). If Will's Google / Planning Center email is different, run:
    ```sql
    update public.allowlist set email = 'his-real-email@example.com' where email = 'wvaughan@gracechurchsc.org';
@@ -73,6 +73,36 @@ In GitHub: repo `wvaughansc/worship-scheduler` -> **Settings -> Secrets and vari
 
 `PCO_SERVICE_TYPE_ID` from `notion-sync` is not needed: this app reads all service types and lets you turn folders on in the Access tab.
 
+## 5b. Run button setup (one time): the `run-schedule` Edge Function
+
+The **Run** button in the Schedule tab needs one Supabase Edge Function. The page never holds a GitHub token; the function keeps it as a secret. If you skip this step, the rest of the page still works, and Run shows "Building from the page is not set up yet. Ask your admin to check setup."
+
+1. Create a fine-grained GitHub token for this repo only:
+   - GitHub -> **Settings -> Developer settings -> Personal access tokens -> Fine-grained tokens -> Generate new token**.
+   - **Repository access**: only `wvaughansc/worship-scheduler`.
+   - **Permissions**: **Actions: Read and write**; **Contents: Read and write**; **Metadata: Read** (automatic). Nothing else.
+   - Copy the token (starts with `github_pat_`).
+2. Deploy the function. In a terminal on your computer (Supabase CLI installed and signed in with `supabase login`):
+   ```bash
+   cd <this repo folder>
+   supabase functions deploy run-schedule --project-ref <project-ref>
+   ```
+   (Or in the Supabase dashboard: **Edge Functions -> Deploy a new function** and upload the folder `supabase/functions/run-schedule/index.ts`.)
+3. Set the function secrets. Either in the Supabase dashboard (**Project Settings -> Edge Functions -> Secrets**) or with the CLI:
+   ```bash
+   supabase secrets set GITHUB_TOKEN=github_pat_... GITHUB_REPO=wvaughansc/worship-scheduler --project-ref <project-ref>
+   ```
+   | Secret name | Value |
+   | --- | --- |
+   | `GITHUB_TOKEN` | The fine-grained token from step 1. |
+   | `GITHUB_REPO` | `wvaughansc/worship-scheduler` |
+   | `SUPABASE_URL` | Provided by Supabase automatically. Use `https://<project-ref>.supabase.co` if you set it by hand. |
+   | `SUPABASE_ANON_KEY` | Provided by Supabase automatically. The anon / publishable key. |
+   | `SUPABASE_SERVICE_ROLE_KEY` | Provided by Supabase automatically. Server-side only. |
+4. Test: sign in as an editor on your home folder, open the **Schedule** tab, pick a month and press **Run**. You should see "Building…", then the month reloads with a fresh proposal. A month with saved changes asks for confirmation first; the replaced proposal stays under **Previous versions**.
+
+To rotate the token later, make a new fine-grained token and run `supabase secrets set GITHUB_TOKEN=... GITHUB_REPO=wvaughansc/worship-scheduler --project-ref <project-ref>` again. No page change is needed.
+
 ## 6. Turn on GitHub Pages
 
 1. Repo `wvaughansc/worship-scheduler` -> **Settings -> Pages**.
@@ -91,7 +121,8 @@ In GitHub: repo `wvaughansc/worship-scheduler` -> **Settings -> Secrets and vari
    - Builds the roster for each target folder from the people on its Planning Center teams only. The full Planning Center people list is saved to `pco_people` for the rules search box, not as the roster.
    - Seeds Greer rules for the Greer adult folder (see README); other folders get an empty rules file (default: at most once a month, no back-to-back).
    - Upgrades stored rules from `schemaVersion` 1 to 2 when needed (and applies the new Greer seed values where the stored value still matches the old seed).
-   - Writes the month's proposal to `schedules`.
+   - Saves that month's Planning Center plans to `schedule_plans` (so the app can show "In Planning Center" before a proposal exists).
+   - Writes the month's proposal to `schedules`; any replaced proposal is kept in `schedule_history`.
 3. If the Action fails, open the run log. The usual causes are a missing secret or a Supabase URL/key mismatch.
 
 ## 8. Sign in and finish setup in the app
@@ -102,7 +133,7 @@ In GitHub: repo `wvaughansc/worship-scheduler` -> **Settings -> Secrets and vari
    - Folders are grouped by campus. Each folder has a campus field: type a campus to override the name prefix, or leave it blank to use the prefix.
    - Add each worship leader's email: role Editor or Viewer, tick the campus or individual folders they can see (a campus checkbox ticks or clears every folder in that campus), choose their home folder, press **Save** on their row. Editors can change rules and save schedule edits only in their home folder; other folders open read-only. Viewers are read-only everywhere.
 3. Open the **Rules** tab for a folder to review or change rules, or click **Start with AI** to copy the prompt plus the current rules file. Paste the AI's JSON answer into **Import rules -> Check file -> Confirm and save**.
-4. Run the Action again with the new folder enabled to build its first proposal.
+4. Run the Action again with the new folder enabled to build its first proposal. After that, editors can press **Run** in the Schedule tab for their home folder and month.
 
 ## Notes
 

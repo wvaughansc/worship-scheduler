@@ -456,7 +456,7 @@ export function buildContext(input) {
 
   const notes = [];
   if (!rows.length) {
-    notes.push(`Planning Center has no plans in ${folder.name || 'this folder'} for ${monthLabel(month)}. Create the plans in Planning Center first, then run this folder again.`);
+    notes.push(`Planning Center has no plans in ${folder.name || 'this folder'} for ${monthLabel(month)}. Create the plans in Planning Center first, then build the schedule again.`);
   }
   const missingTimes = rows.filter((r) => !(r.times || []).some((t) => t.startsAt || t.starts_at));
   if (rows.length && missingTimes.length) {
@@ -1361,7 +1361,7 @@ export function buildProposal(input) {
         balanced: true,
         points: [
           `Planning Center has no plans in ${ctx.folder.name || 'this folder'} for ${ctx.monthLabel}.`,
-          'Create the plans in Planning Center first. Then run this folder again to build a proposal.',
+          'Create the plans in Planning Center first. Then press Run to build a proposal.',
         ],
       },
       solverPenalty: 0,

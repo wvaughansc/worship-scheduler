@@ -20,13 +20,15 @@ engine/                    shared rules + scheduling engine (browser and Node)
   engine/engine.js         context, solver, checker, proposal output, live re-check
   engine/ai-prompt.js      "Start with AI" prompt text (one place)
   engine/rules-view.js     Rules tab people list (team roster only) and search helpers
+  engine/schedule-view.js  Schedule tab helpers: "In Planning Center" rows, Run permission, plain status text
   engine/dates.js          date helpers (America/New_York)
 scripts/                   GitHub Action (Node 20, no dependencies)
   scripts/pco.mjs          read-only Planning Center client
   scripts/sync.mjs         pull PCO, build proposals, write to Supabase
-sql/schema.sql             Supabase tables, row level security, history trigger, first allowlist row
+sql/schema.sql             Supabase tables, row level security, history triggers, first allowlist row
+supabase/functions/run-schedule/  Edge Function: starts a build for the Run button and reports status
 .github/workflows/schedule.yml   monthly + manual Action
-tests/                     engine, validator and Greer rule tests (npm test)
+tests/                     engine, validator, Greer rule and Schedule tab tests (npm test)
 ```
 
 ## Data model (Supabase)
@@ -39,6 +41,8 @@ tests/                     engine, validator and Greer rule tests (npm test)
 | `rules` | Current rules file per folder (`folder_id` -> JSON), `version`, `updated_by`, `updated_at`. |
 | `rules_history` | Previous rules versions; a trigger keeps the last 10 per folder. |
 | `schedules` | Monthly proposal per folder (`folder_id`, `month`), `data` (JSON), optional `manual_edits` saved by editors. |
+| `schedule_plans` | That month's Planning Center plans per folder (`folder_id`, `month`, `plans` JSON), written by the Action so the Schedule tab can show "In Planning Center" before a proposal exists. |
+| `schedule_history` | Previous proposals per folder and month; a trigger keeps the last 10 whenever a proposal is replaced (new build, restore or reset). |
 
 **Security.** Row level security is the gate. A signed-in user can read only their own allowlist row. Reading a folder's rules, history, schedules or roster requires an active allowlist row with that folder (or admin). Writing requires `role = 'editor'` with that folder (or admin), and the page only offers editing on the user's home folder. The GitHub Action uses the Supabase service role key (stored only as a GitHub Actions secret). The Planning Center secrets live only in GitHub Actions secrets. Nothing secret is in this repository.
 
@@ -92,7 +96,9 @@ Seeded automatically the first time the Action builds the Greer adult folder (or
 - On demand: **Actions -> Worship schedule -> Run workflow**, optional `month` (`YYYY-MM`) and `folder` (service type id or part of the name; blank = all enabled folders).
 - Monthly on the 20th at 14:00 UTC: next month, all enabled folders.
 
-Each run: lists service types, snapshots Planning Center people, builds each target folder's roster and rules (seed Greer or empty rules when missing), reads plans (previous, target, and start of next month), blockouts and other-service assignments, builds the proposal with that folder's rules, and upserts `schedules`. If a folder has no plans in the month, it saves a note telling the leader to create the plans in Planning Center first.
+Each run: lists service types, snapshots Planning Center people, builds each target folder's roster and rules (seed Greer or empty rules when missing), reads plans (previous, target, and start of next month), blockouts and other-service assignments, saves the target month's plans to `schedule_plans`, builds the proposal with that folder's rules, and upserts `schedules` (which also snapshots the replaced proposal into `schedule_history`). If a folder has no plans in the month, it saves a note telling the leader to create the plans in Planning Center first.
+
+The **Run** button in the Schedule tab calls the `run-schedule` Edge Function. The function verifies the signed-in user, checks the allowlist with the service role key, checks the same editor rule as the app, and starts `.github/workflows/schedule.yml` through a fine-grained GitHub token held only in function secrets. It returns a run id and reports queued/running/finished plus the conclusion. The page never holds a GitHub token and shows only plain messages. If the function is not deployed, the page says building from the page is not set up yet and asks the admin to check setup.
 
 Local dry run (no Supabase writes):
 
@@ -110,7 +116,7 @@ npm test
 
 - **Sign-in.** Google sign-in via Supabase Auth. Not on the allowlist -> sees nothing.
 - **Folders.** Home folder opens by default. Other allowed folders can be viewed read-only. Viewers are read-only everywhere. Editors edit their home folder (admins edit all).
-- **Schedule tab.** Table of the month's plans (one column per plan, midweek or Saturday plans are normal rows), per-slot dropdowns that re-check live, workload summary, violations/exceptions (critical, attention, notes), final recommendation, copy table, and optional Save changes (stored as `manual_edits`; Reset returns to the generated proposal).
+- **Schedule tab.** The month picker lives in this tab (the header keeps Folder and Sign out). For the selected folder and month it shows two separate sections: **In Planning Center** (read-only: one row per plan in date order, with who is already scheduled, even when no proposal exists yet) and **Proposed Schedule** (one column per plan, midweek or Saturday plans are normal rows, per-slot dropdowns that re-check live, workload summary, violations/exceptions, final recommendation, copy table, Save changes stored as `manual_edits`, Reset to proposal). When there are no plans, it says "No plans in Planning Center for this month yet. Create them in Planning Center first, then run the schedule." Editors also get a **Run** button that builds or rebuilds the proposal from the page (through the `run-schedule` Edge Function), shows a "Building…" state, then reloads the month. Run asks for confirmation when the month has saved manual edits. **Previous versions** lists the last 10 replaced proposals and lets editors restore one.
 - **Rules tab.** Per-person table built from the folder's team roster only (the people on that service type's team in Planning Center). Extra people do not get a row. Fixed choices for every person, pair rules, position rules, app-wide default, optional advanced replacement rules and preferences, add-person search across all Planning Center people (a person outside the team gets a flagged note to add them to the team in Planning Center; the next sync brings them into the roster and they get a row), **Start with AI** (one copy action with the current rules file plus the format and people lists), and **Import rules** (check -> diff -> confirm -> save). The scheduling engine uses the same team roster for assignments and workload/rest counts.
 - **History tab.** Last 10 versions with who changed what, and restore.
 - **Access tab (admin).** Turn folders on/off, edit a folder's campus override, manage the allowlist (email, role, admin, folders, home folder, active).

@@ -314,6 +314,17 @@ async function main() {
       rulesRow = { ...rulesRow, rules, version: (rulesRow.version || 1) + 1 };
     }
 
+    // Save this month's plans (read-only display in the app). Done even when the
+    // month has no plans, so the app can say so plainly.
+    if (db) {
+      const monthPlans = planRecords.filter((p) => String(p.date || '').startsWith(month));
+      await db.upsert(
+        'schedule_plans',
+        { folder_id: serviceTypeId, month, plans: monthPlans, synced_at: new Date().toISOString() },
+        'folder_id,month'
+      );
+    }
+
     // 6. Blockouts and other-service commitments for everyone with a rule or on the roster.
     const extraRuleNames = Object.keys(rules.people || {});
     const peopleNames = uniq([...roster.map((r) => r.name), ...extraRuleNames]);
