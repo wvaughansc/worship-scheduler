@@ -1,0 +1,234 @@
+    const names = new Set(partials.map((p) => (p.slots[pos] || [])[0]).filter(Boolean));
+    return names.size > 1 && names.size <= 6;
+  });
+  if (variedPos) {
+    const perName = new Set();
+    for (const p of partials) {
+      const n = (p.slots[variedPos] || [])[0] || '';
+      if (!n || perName.has(n)) continue;
+      perName.add(n);
+      add(p);
+      if (perName.size >= 5) break;
+    }
+  }
+  return out.sort((a, b) => a.penalty - b.penalty);
+}
+
+export function solveSchedule(ctx) {
+  const rows = ctx.rows || [];
+  if (!rows.length) return { schedule: {}, penalty: 0 };
+  const initialLast = {};
+  if (ctx.prevLastRow && rows.length && diffDays(ctx.prevLastRow.date, rows[0].date) <= 7) {
+    for (const p of ctx.prevLastRow.people || []) initialLast[p] = ctx.prevLastRow.date;
+  }
+  // Count replacement uses already fixed in Planning Center.
+  const initialReps = {};
+  for (let ri = 0; ri < (ctx.rules.replacements || []).length; ri++) {
+    const rep = ctx.rules.replacements[ri];
+    let n = 0;
+    for (const row of rows) {
+      const ex = (ctx.existingSlots || {})[row.key] || {};
+      if ((ex[rep.position] || []).includes(rep.by)) n++;
+    }
+    if (n) initialReps[`r${ri}`] = n;
+  }
+  let states = [{ counts: {}, rowsServed: {}, lastServed: { ...initialLast }, repsUsed: { ...initialReps }, penalty: 0, schedule: {} }];
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    const next = [];
+    for (const st of states) {
+      const options = buildRowOptions(ctx, st, row);
+      for (const opt of options) {
+        if (!Number.isFinite(opt.penalty)) continue;
+        const counts = { ...st.counts };
+        const rowsServed = { ...st.rowsServed };
+        const lastServed = { ...st.lastServed };
+        const repsUsed = { ...st.repsUsed };
+        for (const [k, v] of Object.entries(opt.repsUsedDelta || {})) repsUsed[k] = (repsUsed[k] || 0) + v;
+        for (const p of opt.people) {
+          rowsServed[p] = (rowsServed[p] || 0) + 1;
+          lastServed[p] = row.date;
+        }
+        for (const pos of ctx.positions) {
+          for (const p of opt.slots[pos] || []) counts[p] = (counts[p] || 0) + 1;
+        }
+        next.push({
+          counts,
+          rowsServed,
+          lastServed,
+          repsUsed,
+          penalty: st.penalty + opt.penalty,
+          schedule: { ...st.schedule, [row.key]: opt.slots },
+        });
+      }
+    }
+    next.sort((a, b) => a.penalty - b.penalty);
+    const seen = new Set();
+    const kept = [];
+    for (const s of next) {
+      const sig = JSON.stringify([s.rowsServed, s.lastServed, s.repsUsed]);
+      if (seen.has(sig)) continue;
+      seen.add(sig);
+      kept.push(s);
+      if (kept.length >= 80) break;
+    }
+    states = kept.length ? kept : states;
+  }
+  states.sort((a, b) => a.penalty - b.penalty);
+  const best = states[0];
+  return { schedule: best ? best.schedule : {}, penalty: best ? best.penalty : 0, rowsServed: best ? best.rowsServed : {} };
+}
+
+// ---------- Checker ----------
+
+function slotNames(ctx, slots, position) {
+  const list = slots && Array.isArray(slots[position]) ? slots[position] : [];
+  return list.map((n) => matchName(n, ctx.people) || normalizeName(n)).filter(Boolean);
+}
+
+function commitTimeText(c) {
+  const times = (c && c.times) || [];
+  let start = null;
+  let end = null;
+  for (const t of times) {
+    const s = Date.parse(t.startsAt || t.starts_at || '');
+    const e = Date.parse(t.endsAt || t.ends_at || t.startsAt || t.starts_at || '');
+    if (!Number.isFinite(s) || !Number.isFinite(e) || e <= s) continue;
+    if (start === null || s < start) start = s;
+    if (end === null || e > end) end = e;
+  }
+  if (start === null) return '';
+  const sText = localTime(new Date(start).toISOString());
+  const eText = localTime(new Date(end).toISOString());
+  return ` (${sText}${eText ? '–' + eText : ''})`;
+}
+
+export function checkSchedule(schedule, ctx) {
+  const rows = ctx.rows || [];
+  const violations = [];
+  const add = (severity, category, message, extra) => {
+    violations.push({ severity, category, message, ...(extra || {}) });
+  };
+  const totals = {};
+  const positionsByPerson = {};
+  const servedByPerson = {};
+  for (const p of ctx.people) {
+    totals[p] = 0;
+    positionsByPerson[p] = {};
+    servedByPerson[p] = [];
+  }
+  const dayPeopleByRow = {};
+
+  for (const row of rows) {
+    const slots = schedule[row.key] || {};
+    const dayPeople = new Map();
+    for (const position of ctx.positions) {
+      const names = slotNames(ctx, slots, position);
+      names.forEach((n) => {
+        if (!dayPeople.has(n)) dayPeople.set(n, []);
+        dayPeople.get(n).push(position);
+        if (ctx.people.includes(n)) {
+          totals[n]++;
+          positionsByPerson[n][position] = (positionsByPerson[n][position] || 0) + 1;
+          if (!servedByPerson[n].includes(row.key)) servedByPerson[n].push(row.key);
+        }
+      });
+      if (ctx.requiredPositions.includes(position) && names.length < 1) {
+        add('critical', 'Required position unfilled', `${row.label}: ${position} is unfilled.`, { row: row.key, date: row.date, position });
+      }
+    }
+    dayPeopleByRow[row.key] = dayPeople;
+    const dailySet = new Set(dayPeople.keys());
+
+    for (const [person, positions] of dayPeople) {
+      if (positions.length > 1) {
+        add(
+          'critical',
+          'Assigned twice in the same service',
+          `${person} is assigned ${positions.length} times on ${row.label} (${positions.join(', ')}). Nobody should be assigned twice in the same service.`,
+          { row: row.key, date: row.date, person }
+        );
+      }
+    }
+
+    for (const pair of ctx.hardPairs) {
+      if (dailySet.has(pair.a) && dailySet.has(pair.b)) {
+        add(
+          'critical',
+          'Pair restriction',
+          `${pair.a} and ${pair.b} are both scheduled on ${row.label}. ${pair.note || 'These two must never serve in the same service.'}`,
+          { row: row.key, date: row.date, person: pair.a }
+        );
+      }
+    }
+    for (const pair of ctx.lastResortPairs) {
+      if (dailySet.has(pair.a) && dailySet.has(pair.b)) {
+        add(
+          'attention',
+          'Pair restriction (last resort)',
+          `${pair.a} and ${pair.b} are both scheduled on ${row.label}. Use this only when no other available person can fill the role. ${pair.note || ''}`.trim(),
+          { row: row.key, date: row.date, person: pair.a }
+        );
+      }
+    }
+    for (const rule of ctx.positionRules) {
+      const [pa, pb] = rule.positions;
+      if (slotNames(ctx, slots, pa).length && slotNames(ctx, slots, pb).length) {
+        add(
+          'critical',
+          'Position conflict',
+          `${row.label}: ${pa} and ${pb} are both scheduled. ${rule.note || 'These positions must never be in the same service.'}`,
+          { row: row.key, date: row.date }
+        );
+      }
+    }
+
+    for (const [person, positions] of dayPeople) {
+      if (!ctx.people.includes(person)) continue;
+      const a = availFor(ctx, person, row.date);
+      const posText = positions.join(', ');
+      for (const b of a.confirmedBlockouts || []) {
+        add(
+          'attention',
+          'Confirmed blockout',
+          `${person} is scheduled on ${row.label} (${posText}) during a confirmed blockout${b.reason ? `: ${b.reason}` : ''}. Use only if no alternative exists.`,
+          { row: row.key, date: row.date, person, position: posText }
+        );
+      }
+      for (const b of a.unconfirmedBlockouts || []) {
+        add(
+          'attention',
+          'Unconfirmed blockout',
+          `${person} is scheduled on ${row.label} (${posText}) and has an unconfirmed blockout${b.reason ? `: ${b.reason}` : ''}. Confirm before entering the schedule.`,
+          { row: row.key, date: row.date, person, position: posText }
+        );
+      }
+      for (const c of a.actualConflicts || []) {
+        add(
+          'attention',
+          'Existing commitment conflict',
+          `${person} is scheduled on ${row.label} (${posText}) and has a confirmed ${c.serviceTypeName} commitment${c.position ? ` (${c.position})` : ''} at the same time. No other available combination could fill the required position.`,
+          { row: row.key, date: row.date, person, position: posText }
+        );
+      }
+      for (const c of a.unconfirmedCommitments || []) {
+        if (c.overlaps) {
+          add(
+            'attention',
+            'Unconfirmed commitment conflict',
+            `${person} is scheduled on ${row.label} (${posText}) and has an unconfirmed ${c.serviceTypeName} commitment${c.position ? ` (${c.position})` : ''} at the same time. Confirm before entering the schedule.`,
+            { row: row.key, date: row.date, person, position: posText }
+          );
+        } else {
+          add(
+            'attention',
+            'Unconfirmed commitment',
+            `${person} is scheduled on ${row.label} (${posText}) and has an unconfirmed ${c.serviceTypeName} commitment${c.position ? ` (${c.position})` : ''}. Confirm their availability before entering the schedule.`,
+            { row: row.key, date: row.date, person, position: posText }
+          );
+        }
+      }
+      for (const c of a.otherCommitments || []) {
+        add(
+          'attention',
+          'Same-day commitment (review)',
