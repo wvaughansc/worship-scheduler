@@ -1,0 +1,30 @@
+name: Assemble change
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  assemble:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Apply patch
+        run: |
+          set -e
+          cat .upload/c5_1 .upload/c5_2 .upload/c5_3 | gunzip > /tmp/change.patch
+          echo "1b6403726f750b17cd7d9ea3fabf80c8088de1f42c738e28248ee136292bb8b3  /tmp/change.patch" | sha256sum -c -
+          git apply --whitespace=nowarn /tmp/change.patch
+          git rm -r .upload
+          rm -f .github/workflows/_assemble_change.yml
+      - name: Commit and push
+        run: |
+          git config user.name "wvaughansc"
+          git config user.email "will102.mail@gmail.com"
+          git add -A
+          git commit -m "Round 4: Planning Center folder tree in sync, Access tab and pickers"
+          for i in 1 2 3 4 5; do
+            if git push origin HEAD:main; then exit 0; fi
+            git pull --rebase origin main
+          done
+          exit 1
