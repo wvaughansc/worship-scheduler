@@ -1,0 +1,23 @@
+name: Assemble change
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  assemble:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply patch
+        run: |
+          set -e
+          cat .upload/c7_0 .upload/c7_1 | gunzip > /tmp/change.patch
+          echo "a61886599204262e6786a2572af76017a7cce3f04200e72bdbb91b881dafb863  /tmp/change.patch" | sha256sum -c -
+          git apply --whitespace=nowarn /tmp/change.patch
+          git rm -r .upload
+          rm -f .github/workflows/_assemble_change.yml
+          git config user.name "wvaughansc"
+          git config user.email "will102.mail@gmail.com"
+          git add -A
+          git commit -m "Round 6: refresh only by default; build proposals only when asked"
+          for i in 1 2 3 4 5; do git push && break || sleep 3; done
