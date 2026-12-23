@@ -1,0 +1,1403 @@
+// Grace Church Worship Scheduler - browser app (static page, no build step).
+// Reads schedules, rules, roster and allowlist from Supabase after Google
+// sign-in. All access checks are enforced by Supabase row level security.
+
+import { CONFIG } from './config.js';
+import { SupabaseClient } from './supabase.js';
+import {
+  hydrateContext,
+  checkSchedule,
+  scheduleToText,
+} from '../engine/engine.js';
+import { localTime, monthLabel, parseMonth } from '../engine/dates.js';
+import {
+  FREQUENCIES,
+  PAIR_RULES,
+  POSITION_RULES,
+  REPLACEMENT_WHEN,
+  PREFERENCE_CHOICES,
+  DEFAULT_FREQUENCY,
+  frequencyLabel,
+  pairRuleLabel,
+  positionRuleLabel,
+} from '../engine/rules-format.js';
+import {
+  emptyRules,
+  validateRules,
+  diffRules,
+} from '../engine/rules.js';
+import { buildAiPrompt } from '../engine/ai-prompt.js';
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+const esc = (s) =>
+  String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const enc = (s) => encodeURIComponent(String(s));
+const clone = (o) => (o == null ? o : JSON.parse(JSON.stringify(o)));
+const uniq = (list) => {
+  const out = [];
+  for (const x of list) if (x && !out.includes(x)) out.push(x);
+  return out;
+};
+
+const state = {
+  api: null,
+  email: '',
+  allow: null,
+  allFolders: [],
+  folder: null,
+  month: '',
+  tab: 'schedule',
+  shellBound: false,
+  sched: null,
+  rulesView: null,
+  history: null,
+  access: null,
+  pcoPeople: null,
+};
+
+let toastTimer = null;
+function toast(msg, kind = '') {
+  const el = $('#toast');
+  el.textContent = msg;
+  el.className = 'toast' + (kind === 'bad' ? ' bad' : '');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.add('hidden'), 4200);
+}
+
+function gate(html) {
+  $('#gateCard').innerHTML = html;
+  $('#gate').classList.remove('hidden');
+  $('#app').classList.add('hidden');
+}
+function showApp() {
+  $('#gate').classList.add('hidden');
+  $('#app').classList.remove('hidden');
+}
+function wireGate() {
+  const si = $('#gateSignIn');
+  if (si) si.onclick = () => state.api.signInWithGoogle();
+  const so = $('#gateSignOut');
+  if (so) so.onclick = async () => { await state.api.signOut(); location.reload(); };
+  const rt = $('#gateRetry');
+  if (rt) rt.onclick = () => location.reload();
+}
+function signInHtml(errorMsg) {
+  return `
+    <h1>Grace Church Worship Scheduler</h1>
+    <p>Sign in with your Google account. Access is limited to leaders on the allowlist.</p>
+    <div class="g-actions"><button class="btn" id="gateSignIn" type="button">Sign in with Google</button></div>
+    ${errorMsg ? `<div class="err" role="alert">${esc(errorMsg)}</div>` : ''}`;
+}
+function notAllowedHtml() {
+  return `
+    <h1>Not on the allowlist</h1>
+    <p>This Google account (<strong>${esc(state.email)}</strong>) is not allowed to see any folders yet. Ask Will Vaughan to add your email to the allowlist and give you a folder.</p>
+    <div class="g-actions"><button class="btn secondary" id="gateSignOut" type="button">Sign out</button></div>`;
+}
+function setupHtml() {
+  return `
+    <h1>Setup needed</h1>
+    <div class="setup">
+      <p>This page has no Supabase settings yet. Open <code>js/config.js</code> in the repository and fill in <code>SUPABASE_URL</code> and <code>SUPABASE_ANON_KEY</code>.</p>
+      <p>Then run <code>sql/schema.sql</code> in the Supabase SQL Editor and follow <code>SETUP.md</code> for Google sign-in.</p>
+    </div>`;
+}
+
+function currentMonth() {
+  const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit' }).formatToParts(new Date());
+  return `${parts.find((p) => p.type === 'year').value}-${parts.find((p) => p.type === 'month').value}`;
+}
+
+// ---------- Access helpers ----------
+
+function allowedFolders() {
+  if (!state.allow) return [];
+  const all = state.allFolders || [];
+  return state.allow.is_admin ? all : all.filter((f) => (state.allow.folders || []).includes(f.id));
+}
+function homeFolderId() {
+  const allowed = allowedFolders();
+  if (!allowed.length) return '';
+  const home = state.allow && state.allow.home_folder;
+  if (home && allowed.some((f) => f.id === home)) return home;
+  const enabled = allowed.find((f) => f.enabled);
+  return (enabled || allowed[0]).id;
+}
+function visibleFolders() {
+  const allowed = allowedFolders();
+  return allowed.filter((f) => f.enabled || f.id === homeFolderId() || (state.folder && f.id === state.folder.id));
+}
+function canEdit() {
+  if (!state.allow || !state.folder) return false;
+  if (state.allow.role !== 'editor') return false;
+  return state.allow.is_admin || state.folder.id === homeFolderId();
+}
+
+// ---------- Shell ----------
+
+function renderHeader() {
+  const folders = visibleFolders();
+  const sel = $('#folderSelect');
+  sel.innerHTML = folders
+    .map((f) => `<option value="${esc(f.id)}" ${state.folder && f.id === state.folder.id ? 'selected' : ''}>${esc(f.name)}${f.enabled ? '' : ' (not enabled)'}</option>`)
+    .join('');
+  $('#monthInput').value = state.month;
+  const home = homeFolderId();
+  const roleText = state.allow.role === 'editor' ? 'editor' : 'viewer';
+  const folderNote = state.folder
+    ? state.folder.id === home || state.allow.is_admin
+      ? canEdit() ? 'can edit' : 'read-only'
+      : 'read-only (viewing another folder)'
+    : '';
+  $('#userLine').textContent = `${state.email} · ${roleText}${state.allow.is_admin ? ' · admin' : ''}${folderNote ? ' · ' + folderNote : ''}`;
+  $('#accessTab').classList.toggle('hidden', !state.allow.is_admin);
+}
+
+function initShell() {
+  if (!state.shellBound) {
+    state.shellBound = true;
+    $('#folderSelect').addEventListener('change', async (e) => {
+      const f = allowedFolders().find((x) => x.id === e.target.value);
+      if (!f) return;
+      state.folder = f;
+      renderHeader();
+      await showTab();
+    });
+    $('#monthInput').addEventListener('change', async (e) => {
+      const v = e.target.value;
+      if (!/^\d{4}-\d{2}$/.test(v)) return;
+      state.month = v;
+      await showTab();
+    });
+    $('#tabs').addEventListener('click', async (e) => {
+      const btn = e.target.closest('[data-tab]');
+      if (!btn) return;
+      state.tab = btn.dataset.tab;
+      await showTab();
+    });
+    $('#signOutBtn').addEventListener('click', async () => {
+      await state.api.signOut();
+      location.reload();
+    });
+    const main = $('#main');
+    main.addEventListener('click', onClick);
+    main.addEventListener('change', onChange);
+    main.addEventListener('input', onInput);
+  }
+  renderHeader();
+}
+
+async function showTab() {
+  if (!state.allow || !state.folder) return;
+  if (!['schedule', 'rules', 'history', 'access'].includes(state.tab)) state.tab = 'schedule';
+  if (state.tab === 'access' && !state.allow.is_admin) state.tab = 'schedule';
+  $$('#tabs .tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === state.tab));
+  renderHeader();
+  try {
+    if (state.tab === 'schedule') await loadSchedule();
+    else if (state.tab === 'rules') await loadRules();
+    else if (state.tab === 'history') await loadHistory();
+    else if (state.tab === 'access') await loadAccess();
+  } catch (err) {
+    $('#main').innerHTML = errorCard(err);
+  }
+}
+
+function errorCard(err) {
+  return `<div class="card"><div class="banner bad">${esc(err && err.message ? err.message : String(err))}</div></div>`;
+}
+function readOnlyBanner() {
+  if (canEdit()) return '';
+  return `<div class="banner info">You are viewing <strong>${esc(state.folder.name)}</strong> read-only. ${state.allow && state.allow.role === 'editor' ? 'Your home folder is editable; switch to it to make changes.' : 'Your allowlist role is viewer.'}</div>`;
+}
+
+// ---------- Schedule tab ----------
+
+const SCHED_EMPTY = () => ({ row: null, rulesRow: null, folder: state.folder });
+
+async function loadSchedule() {
+  const folder = state.folder;
+  const month = state.month;
+  $('#main').innerHTML = '<div class="card"><p class="muted">Loading schedule…</p></div>';
+  const [schedRows, ruleRows, folderRows] = await Promise.all([
+    state.api.select('schedules', `folder_id=eq.${enc(folder.id)}&month=eq.${enc(month)}&select=*`),
+    state.api.select('rules', `folder_id=eq.${enc(folder.id)}&select=*`),
+    state.api.select('service_types', `id=eq.${enc(folder.id)}&select=*`),
+  ]);
+  if (folderRows && folderRows[0]) Object.assign(folder, folderRows[0]);
+  const row = schedRows && schedRows[0] ? schedRows[0] : null;
+  const rulesRow = ruleRows && ruleRows[0] ? ruleRows[0] : null;
+  if (!row) {
+    state.sched = SCHED_EMPTY();
+    renderSchedule();
+    return;
+  }
+  const data = row.data || {};
+  const rules = rulesRow ? rulesRow.rules : data.rules || emptyRules(folder, { positions: folder.positions || [] });
+  const ctx = hydrateContext(data, rules);
+  const schedule = clone(row.manual_edits || data.schedule || {});
+  const checked = checkSchedule(schedule, ctx);
+  state.sched = { row, rulesRow, folder, data, rules, ctx, schedule, checked, dirty: false };
+  renderSchedule();
+}
+
+function candidateNamesFor(ctx, pos, current) {
+  const names = (ctx.people || []).filter((n) => (ctx.personPositions?.[n] || []).includes(pos));
+  if (current && !names.includes(current)) names.push(current);
+  names.sort((a, b) => a.localeCompare(b));
+  return names;
+}
+
+function scheduleTableHtml(s) {
+  const { data, ctx, schedule } = s;
+  const rows = data.rows || [];
+  const positions = ctx.positions || [];
+  const editable = canEdit();
+  let html = '<div class="table-wrap"><table class="sched"><thead><tr><th class="pos-col">Position</th>';
+  for (const row of rows) {
+    const times = (row.times || []).map((t) => localTime(t.startsAt)).filter(Boolean).join(' & ');
+    html += `<th><div class="row-date">${esc(row.label)}</div>${row.title ? `<div class="row-title">${esc(row.title)}</div>` : ''}${times ? `<div class="row-times">${esc(times)}</div>` : ''}</th>`;
+  }
+  html += '</tr></thead><tbody>';
+  for (const pos of positions) {
+    const required = (ctx.requiredPositions || []).includes(pos);
+    const slots = ctx.slotsPerPosition?.[pos] || 1;
+    html += `<tr class="${required ? '' : 'optional'}"><td class="pos">${esc(pos)}${required ? '' : '<div class="muted small">optional</div>'}</td>`;
+    for (const row of rows) {
+      const rowSlots = (schedule[row.key] && schedule[row.key][pos]) || [];
+      html += '<td>';
+      for (let i = 0; i < slots; i++) {
+        const val = rowSlots[i] || '';
+        if (!editable) {
+          html += `<div class="cell-name">${esc(val || '—')}</div>`;
+          continue;
+        }
+        const candidates = candidateNamesFor(ctx, pos, val);
+        const roster = new Set(ctx.rosterNames || []);
+        html += `<select data-change="slot" data-row="${esc(row.key)}" data-pos="${esc(pos)}" data-slot="${i}" aria-label="${esc(pos)} ${esc(row.date)}">`;
+        html += '<option value="">—</option>';
+        for (const n of candidates) {
+          html += `<option value="${esc(n)}" ${n === val ? 'selected' : ''}>${esc(n)}${roster.has(n) ? '' : ' (not on team)'}</option>`;
+        }
+        html += '</select>';
+      }
+      html += '</td>';
+    }
+    html += '</tr>';
+  }
+  html += '</tbody></table></div>';
+  return html;
+}
+
+function violationsHtml(checked) {
+  const list = (checked && checked.violations) || [];
+  if (!list.length) return '<div class="ok-box">No rule violations or exceptions in this schedule.</div>';
+  const groups = [
+    ['critical', 'Critical — must fix', 'badge critical', 'alert critical'],
+    ['attention', 'Attention — review', 'badge attention', 'alert'],
+    ['note', 'Notes', 'badge note', 'alert'],
+  ];
+  let html = '';
+  for (const [sev, title, badge, cls] of groups) {
+    const items = list.filter((v) => v.severity === sev);
+    if (!items.length) continue;
+    html += `<div class="${cls}"><h4>${esc(title)} (${items.length})</h4><ul class="viol">`;
+    for (const v of items) html += `<li><span class="${badge}">${esc(sev)}</span><strong>${esc(v.category)}:</strong> ${esc(v.message)}</li>`;
+    html += '</ul></div>';
+  }
+  return html;
+}
+
+function workloadHtml(checked) {
+  const rows = (checked && checked.workload) || [];
+  if (!rows.length) return '<p class="muted">No workload to show.</p>';
+  let html = '<div class="table-wrap"><table class="plain"><thead><tr><th>Person</th><th>Previous month</th><th>Proposed</th><th>Services</th><th>Positions</th></tr></thead><tbody>';
+  for (const w of rows) {
+    const heavy = w.services >= 3 && !['every_week', 'every_other_week'].includes(w.frequency) && w.frequency !== 'never';
+    html += `<tr class="${w.proposed === 0 ? 'zero' : ''} ${heavy ? 'heavy' : ''}"><td>${esc(w.person)}</td><td class="num">${w.previous || 0}</td><td class="num prop">${w.proposed || 0}</td><td class="num">${w.services || 0}</td><td>${esc(w.positions || '—')}</td></tr>`;
+  }
+  html += '</tbody></table></div>';
+  return html;
+}
+
+function recommendationHtml(s) {
+  const rec = (s.checked && s.checked.recommendation) || { points: [] };
+  let html = '<ul>' + rec.points.map((p) => `<li>${esc(p)}</li>`).join('') + '</ul>';
+  const notes = (s.data.context && s.data.context.notes) || [];
+  if (notes.length) {
+    html += '<h3>Data notes</h3><ul>' + notes.map((n) => `<li>${esc(n)}</li>`).join('') + '</ul>';
+  }
+  return html;
+}
+
+function renderSchedule() {
+  const s = state.sched;
+  const folder = state.folder;
+  const month = state.month;
+  if (!s || !s.row) {
+    $('#main').innerHTML = `
+      ${readOnlyBanner()}
+      <div class="card">
+        <h2>No proposal yet for ${esc(folder.name)} — ${esc(monthLabel(month))}</h2>
+        <p class="hint">Proposals are built by the GitHub Action from Planning Center plans, blockouts and other-service assignments. This page only reads them.</p>
+        <p>Run <strong>Actions → Worship schedule → Run workflow</strong> in the <code>worship-scheduler</code> repository with month <code>${esc(month)}</code> and folder <code>${esc(folder.name)}</code>. If Planning Center has no plans for this month yet, create the plans in Planning Center first.</p>
+        <div class="toolbar"><button class="btn secondary" type="button" data-action="go-rules">Open rules for this folder</button></div>
+      </div>`;
+    return;
+  }
+  const data = s.data || {};
+  const summary = s.checked ? s.checked.summary : data.summary || { critical: 0, attention: 0, notes: 0 };
+  const generated = s.row.generated_at ? new Date(s.row.generated_at).toLocaleString('en-US', { timeZone: 'America/New_York' }) : '';
+  const emptyNoPlans = data.emptyReason === 'no_plans' || !(data.rows || []).length;
+
+  let html = readOnlyBanner();
+  html += `
+    <section class="card">
+      <h2>${esc(folder.name)} — ${esc(data.monthLabel || monthLabel(month))}</h2>
+      <p class="hint" style="margin:0">Proposal generated ${esc(generated)}${s.rulesRow ? ` · rules version ${s.rulesRow.version}` : ''}. Planning Center entries for this month are kept and open slots are filled around them. Nothing is ever written to Planning Center.</p>
+    </section>`;
+
+  if (emptyNoPlans) {
+    const points = (data.recommendation && data.recommendation.points) || [
+      `Planning Center has no plans in ${folder.name} for ${monthLabel(month)}. Create the plans in Planning Center first, then run this folder again.`,
+    ];
+    html += `<div class="banner warn"><strong>No plans in Planning Center yet.</strong><ul class="viol" style="margin-top:6px">${points.map((p) => `<li>${esc(p)}</li>`).join('')}</ul></div>`;
+    $('#main').innerHTML = html;
+    return;
+  }
+
+  const editable = canEdit();
+  html += `
+    <div id="bannerBox">${bannerForSummary(summary)}</div>
+    <section class="card">
+      <h2>A. Proposed Schedule</h2>
+      <p class="hint">Each column is one plan in Planning Center, in date order. Dropdown changes re-check the rules and workload live. Blank = unfilled. Changes are saved only when you press Save changes.</p>
+      <div class="toolbar">
+        ${editable ? '<button class="btn" type="button" data-action="save-schedule">Save changes</button>' : ''}
+        <button class="btn secondary" type="button" data-action="copy-table">Copy table</button>
+        ${editable && s.row.manual_edits ? '<button class="btn secondary" type="button" data-action="reset-schedule">Reset to proposal</button>' : ''}
+        <span class="hint" id="editNote" style="margin:0">${s.row.manual_edits ? 'Showing saved edits.' : 'Showing the generated proposal.'}</span>
+      </div>
+      <div id="scheduleTableBox">${scheduleTableHtml(s)}</div>
+      <details style="margin-top:10px">
+        <summary style="cursor:pointer;color:var(--navy);font-weight:600">Copy-ready table</summary>
+        <textarea class="copy-area mono" id="copyArea" readonly>${esc(scheduleToText(data, s.schedule))}</textarea>
+      </details>
+    </section>
+
+    <section class="card">
+      <h2>C. Rule Violations &amp; Exceptions</h2>
+      <div id="violationsBox">${violationsHtml(s.checked)}</div>
+    </section>
+
+    <section class="card">
+      <h2>B. Workload Summary</h2>
+      <p class="hint">Proposed = assignment slots this month. Services = services served (a person in two slots one service counts once). Previous month comes from this folder's plans in Planning Center.</p>
+      <div id="workloadBox">${workloadHtml(s.checked)}</div>
+    </section>
+
+    <section class="card">
+      <h2>D. Final Recommendation</h2>
+      <div id="recommendationBox">${recommendationHtml(s)}</div>
+    </section>
+
+    <footer class="page-foot">Read-only toward Planning Center. Enter the final schedule in Planning Center by hand.</footer>`;
+  $('#main').innerHTML = html;
+}
+
+function bannerForSummary(summary) {
+  if (summary.critical) return `<div class="banner bad">${summary.critical} critical item${summary.critical === 1 ? '' : 's'} must be fixed before entering the schedule. ${summary.attention} attention item${summary.attention === 1 ? '' : 's'}.</div>`;
+  if (summary.attention) return `<div class="banner warn">${summary.attention} item${summary.attention === 1 ? '' : 's'} need review before entering the schedule.</div>`;
+  return '<div class="banner ok">No critical or attention items. Review the schedule, then enter it in Planning Center by hand.</div>';
+}
+
+function updateScheduleResults() {
+  const s = state.sched;
+  if (!s || !s.row || s.data.emptyReason === 'no_plans') return;
+  s.checked = checkSchedule(s.schedule, s.ctx);
+  const summary = s.checked.summary;
+  const banner = $('#bannerBox');
+  if (banner) banner.innerHTML = bannerForSummary(summary);
+  const v = $('#violationsBox');
+  if (v) v.innerHTML = violationsHtml(s.checked);
+  const w = $('#workloadBox');
+  if (w) w.innerHTML = workloadHtml(s.checked);
+  const r = $('#recommendationBox');
+  if (r) r.innerHTML = recommendationHtml(s);
+  const ca = $('#copyArea');
+  if (ca) ca.value = scheduleToText(s.data, s.schedule);
+  const tb = $('#scheduleTableBox');
+  if (tb) tb.innerHTML = scheduleTableHtml(s);
+  const note = $('#editNote');
+  if (note) note.textContent = s.dirty ? 'Edited — not saved yet.' : s.row.manual_edits ? 'Showing saved edits.' : 'Showing the generated proposal.';
+}
+
+// ---------- Rules tab ----------
+
+async function ensurePcoPeople() {
+  if (!state.pcoPeople) {
+    try {
+      state.pcoPeople = await state.api.select('pco_people', 'select=id,full_name&order=full_name.asc');
+    } catch (e) {
+      state.pcoPeople = [];
+    }
+  }
+  return state.pcoPeople;
+}
+
+function rosterNames() {
+  return (state.folder.roster || []).map((r) => r.name).filter(Boolean);
+}
+function allPeopleNames() {
+  const rv = state.rulesView;
+  const extra = rv ? Object.keys(rv.edit.people || {}) : [];
+  return uniq([...rosterNames(), ...extra]).sort((a, b) => a.localeCompare(b));
+}
+function allowedPositions() {
+  const rv = state.rulesView;
+  return uniq([...(state.folder.positions || []), ...((rv && rv.edit.positions) || [])]);
+}
+function validationOptions() {
+  return {
+    rosterNames: rosterNames(),
+    extraNames: (state.pcoPeople || []).map((p) => p.full_name),
+    allowedPositions: allowedPositions(),
+    folderId: state.folder.id,
+    folderName: state.folder.name,
+  };
+}
+
+async function loadRules() {
+  const folder = state.folder;
+  $('#main').innerHTML = '<div class="card"><p class="muted">Loading rules…</p></div>';
+  const [ruleRows, folderRows] = await Promise.all([
+    state.api.select('rules', `folder_id=eq.${enc(folder.id)}&select=*`),
+    state.api.select('service_types', `id=eq.${enc(folder.id)}&select=*`),
+  ]);
+  if (folderRows && folderRows[0]) Object.assign(folder, folderRows[0]);
+  await ensurePcoPeople();
+  const saved = ruleRows && ruleRows[0] ? ruleRows[0] : null;
+  const base = saved ? clone(saved.rules) : emptyRules(folder, { positions: folder.positions || [] });
+  state.rulesView = {
+    savedRow: saved,
+    saved: clone(base),
+    edit: clone(base),
+    errors: [],
+    importText: '',
+    importResult: null,
+    searchQuery: '',
+    promptText: '',
+    promptCopied: false,
+  };
+  renderRules();
+}
+
+function personRowHtml(name) {
+  const rv = state.rulesView;
+  const editable = canEdit();
+  const dis = editable ? '' : 'disabled';
+  const rosterPerson = (state.folder.roster || []).find((r) => r.name === name) || null;
+  const rule = rv.edit.people[name];
+  const onTeam = !!rosterPerson;
+  const defFreq = (rv.edit.defaults && rv.edit.defaults.frequency) || DEFAULT_FREQUENCY;
+  const freq = rule && rule.frequency ? rule.frequency : '';
+  const positions = rule && Array.isArray(rule.positions) && rule.positions.length ? rule.positions : (rosterPerson && rosterPerson.positions) || [];
+  const share = (rule && rule.cannotShareSundayWith) || [];
+  const others = allPeopleNames().filter((n) => n !== name);
+  const freqOptions = ['<option value="">Use default (' + esc(frequencyLabel(defFreq)) + ')</option>']
+    .concat(FREQUENCIES.map((f) => `<option value="${esc(f.value)}" ${freq === f.value ? 'selected' : ''}>${esc(f.label)}</option>`))
+    .join('');
+  const max = rule && rule.maxPerMonth != null ? rule.maxPerMonth : '';
+  const maxOptions = ['<option value="">No extra cap</option>']
+    .concat([1, 2, 3, 4].map((n) => `<option value="${n}" ${String(max) === String(n) ? 'selected' : ''}>${n} per month</option>`))
+    .join('');
+  const shareList = others.length
+    ? others.map((o) => `<label><input type="checkbox" data-change="share" data-person="${esc(name)}" data-other="${esc(o)}" ${share.includes(o) ? 'checked' : ''} ${dis}> ${esc(o)}</label>`).join('')
+    : '<span class="muted small">No other people yet.</span>';
+  return `<tr>
+    <td>
+      <div class="person-name">${esc(name)}${onTeam ? '' : '<span class="not-team">not on team</span>'}</div>
+      <div class="person-pos">${esc(positions.length ? positions.join(', ') : 'no positions yet')}</div>
+      ${onTeam ? '' : `<div class="team-note">Add ${esc(name)} to the team for ${esc(state.folder.name)} in Planning Center so they show up automatically next time.</div>`}
+    </td>
+    <td><select data-change="person-field" data-person="${esc(name)}" data-field="frequency" ${dis}>${freqOptions}</select></td>
+    <td><select data-change="person-field" data-person="${esc(name)}" data-field="maxPerMonth" ${dis}>${maxOptions}</select></td>
+    <td><input type="checkbox" data-change="person-field" data-person="${esc(name)}" data-field="priority" ${rule && rule.priority ? 'checked' : ''} ${dis} aria-label="Schedule first for ${esc(name)}"></td>
+    <td><input type="checkbox" data-change="person-field" data-person="${esc(name)}" data-field="exemptRest" ${rule && rule.exemptRest ? 'checked' : ''} ${dis} aria-label="Exempt from rest rules for ${esc(name)}"></td>
+    <td>
+      <details class="share"><summary>${share.length ? `${share.length} selected` : 'Choose names'}</summary><div class="share-list">${shareList}</div></details>
+      ${share.length ? `<div class="person-pos">${esc(share.join(', '))}</div>` : ''}
+    </td>
+    <td><input type="text" class="note-input" data-input="person-note" data-person="${esc(name)}" value="${esc((rule && rule.note) || '')}" placeholder="Optional note (not used by scheduler)" ${dis}></td>
+  </tr>`;
+}
+
+function searchResultsHtml() {
+  const rv = state.rulesView;
+  const q = rv.searchQuery.trim().toLowerCase();
+  if (!q) return '';
+  const roster = state.folder.roster || [];
+  const rosterSet = new Set(roster.map((r) => r.name));
+  const rosterMatches = roster.filter((r) => r.name.toLowerCase().includes(q)).slice(0, 6);
+  const pcoMatches = (state.pcoPeople || [])
+    .filter((p) => (p.full_name || '').toLowerCase().includes(q) && !rosterSet.has(p.full_name) && !rv.edit.people[p.full_name])
+    .slice(0, 8);
+  if (!rosterMatches.length && !pcoMatches.length) return '<p class="hint" style="margin-top:8px">No matches. Check the spelling in Planning Center.</p>';
+  let html = '<div class="search-results">';
+  for (const p of rosterMatches) {
+    html += `<div class="search-result"><span>${esc(p.name)} <span class="muted">· already on the team (listed above)</span></span></div>`;
+  }
+  for (const p of pcoMatches) {
+    html += `<div class="search-result"><span>${esc(p.full_name)} <span class="muted">· in Planning Center, not on this team</span></span><button class="btn small secondary" type="button" data-action="add-person" data-name="${esc(p.full_name)}">Add rule</button></div>`;
+  }
+  html += '</div>';
+  return html;
+}
+
+function importResultHtml() {
+  const rv = state.rulesView;
+  const r = rv.importResult;
+  if (!r) return '';
+  if (!r.ok) {
+    return `<div class="banner bad" style="margin-top:10px"><strong>The file was rejected. Nothing was saved.</strong><ul class="error-list">${r.errors.map((e) => `<li>${esc(e)}</li>`).join('')}</ul></div>`;
+  }
+  let html = `<div class="banner ok" style="margin-top:10px">The file is valid${r.warnings && r.warnings.length ? ' with notes' : ''}. Review the changes, then confirm.</div>`;
+  if (r.warnings && r.warnings.length) {
+    html += `<ul class="viol" style="margin-bottom:8px">${r.warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul>`;
+  }
+  html += `<h3>What will change</h3><ul class="diff-list">${r.diff.map((d) => `<li>${esc(d)}</li>`).join('')}</ul>`;
+  if (canEdit()) {
+    html += `<div class="toolbar"><button class="btn" type="button" data-action="confirm-import">Confirm and save</button><button class="btn secondary" type="button" data-action="cancel-import">Cancel</button></div>`;
+  } else {
+    html += '<p class="hint">Only an editor can save imported rules.</p>';
+  }
+  return html;
+}
+
+function optionList(items, selected, emptyLabel) {
+  let html = emptyLabel != null ? `<option value="">${esc(emptyLabel)}</option>` : '';
+  for (const it of items) {
+    const value = typeof it === 'string' ? it : it.value;
+    const label = typeof it === 'string' ? it : it.label;
+    html += `<option value="${esc(value)}" ${String(selected) === String(value) ? 'selected' : ''}>${esc(label)}</option>`;
+  }
+  return html;
+}
+
+function renderRules() {
+  const rv = state.rulesView;
+  if (!rv) return;
+  const editable = canEdit();
+  const dis = editable ? '' : 'disabled';
+  const folder = state.folder;
+  const roster = folder.roster || [];
+  const names = allPeopleNames();
+  const positions = allowedPositions();
+  const extraPeople = Object.keys(rv.edit.people || {}).filter((n) => !roster.some((r) => r.name === n));
+  const dirty = JSON.stringify(rv.saved) !== JSON.stringify(rv.edit);
+
+  const pairRows = (rv.edit.pairs || [])
+    .map((p, i) => `<tr>
+      <td><select data-change="pair-field" data-index="${i}" data-field="a" ${dis}>${optionList(names, p.people && p.people[0], 'Choose person')}</select></td>
+      <td><select data-change="pair-field" data-index="${i}" data-field="b" ${dis}>${optionList(names, p.people && p.people[1], 'Choose person')}</select></td>
+      <td><select data-change="pair-field" data-index="${i}" data-field="rule" ${dis}>${optionList(PAIR_RULES, p.rule)}</select></td>
+      <td><input type="text" class="note-input" data-input="pair-note" data-index="${i}" value="${esc(p.note || '')}" placeholder="Optional note" ${dis}></td>
+      <td><button class="btn small danger" type="button" data-action="remove-pair" data-index="${i}" ${dis}>Remove</button></td>
+    </tr>`)
+    .join('');
+
+  const posRuleRows = (rv.edit.positionRules || [])
+    .map((p, i) => `<tr>
+      <td><select data-change="position-rule-field" data-index="${i}" data-field="pa" ${dis}>${optionList(positions, p.positions && p.positions[0], 'Choose position')}</select></td>
+      <td><select data-change="position-rule-field" data-index="${i}" data-field="pb" ${dis}>${optionList(positions, p.positions && p.positions[1], 'Choose position')}</select></td>
+      <td><select data-change="position-rule-field" data-index="${i}" data-field="rule" ${dis}>${optionList(POSITION_RULES, p.rule)}</select></td>
+      <td><input type="text" class="note-input" data-input="position-rule-note" data-index="${i}" value="${esc(p.note || '')}" placeholder="Optional note" ${dis}></td>
+      <td><button class="btn small danger" type="button" data-action="remove-position-rule" data-index="${i}" ${dis}>Remove</button></td>
+    </tr>`)
+    .join('');
+
+  const replacementRows = (rv.edit.replacements || [])
+    .map((r, i) => `<tr>
+      <td><select data-change="replacement-field" data-index="${i}" data-field="by" ${dis}>${optionList(names, r.by, 'Replacement')}</select></td>
+      <td><select data-change="replacement-field" data-index="${i}" data-field="for" ${dis}>${optionList(names, r.for, 'Replaces')}</select></td>
+      <td><select data-change="replacement-field" data-index="${i}" data-field="position" ${dis}>${optionList(positions, r.position, 'Position')}</select></td>
+      <td><select data-change="replacement-field" data-index="${i}" data-field="maxPerMonth" ${dis}>${optionList(['1', '2', '3', '4'], String(r.maxPerMonth || 1))}</select></td>
+      <td><select data-change="replacement-field" data-index="${i}" data-field="when" ${dis}>${optionList(REPLACEMENT_WHEN, r.when || 'when_available')}</select></td>
+      <td><button class="btn small danger" type="button" data-action="remove-replacement" data-index="${i}" ${dis}>Remove</button></td>
+    </tr>`)
+    .join('');
+
+  const preferenceRows = (rv.edit.preferences || [])
+    .map((p, i) => `<tr>
+      <td><select data-change="preference-field" data-index="${i}" data-field="person" ${dis}>${optionList(names, p.person, 'Person')}</select></td>
+      <td><select data-change="preference-field" data-index="${i}" data-field="position" ${dis}>${optionList(positions, p.position, 'Position')}</select></td>
+      <td><select data-change="preference-field" data-index="${i}" data-field="preference" ${dis}>${optionList(PREFERENCE_CHOICES, p.preference)}</select></td>
+      <td><input type="text" class="note-input" data-input="preference-note" data-index="${i}" value="${esc(p.note || '')}" placeholder="Optional note" ${dis}></td>
+      <td><button class="btn small danger" type="button" data-action="remove-preference" data-index="${i}" ${dis}>Remove</button></td>
+    </tr>`)
+    .join('');
+
+  const defaults = rv.edit.defaults || { frequency: DEFAULT_FREQUENCY, noBackToBack: true };
+
+  let html = readOnlyBanner();
+  html += `
+    <section class="card">
+      <h2>Rules for ${esc(folder.name)}</h2>
+      <p class="hint">Rules belong to this folder only. Students, Forge and other folders have their own separate rules. The scheduler never counts service in other folders. ${rv.savedRow ? `Current version ${rv.savedRow.version}${rv.savedRow.updated_by ? `, last changed by ${esc(rv.savedRow.updated_by)}` : ''}.` : 'No saved rules yet; the defaults below apply until you save.'}</p>
+      <div class="toolbar">
+        ${editable ? `<button class="btn" type="button" data-action="save-rules">Save rules</button>` : ''}
+        <button class="btn secondary" type="button" data-action="start-ai">Start with AI</button>
+        <span class="hint" id="rulesDirty" style="margin:0">${dirty ? 'Unsaved changes' : 'No unsaved changes'}</span>
+      </div>
+      ${rv.errors && rv.errors.length ? `<div class="banner bad"><strong>Rules were not saved. Fix these items:</strong><ul class="error-list">${rv.errors.map((e) => `<li>${esc(e)}</li>`).join('')}</ul></div>` : ''}
+      ${rv.promptText ? `<details ${rv.promptCopied ? '' : 'open'} style="margin-top:8px"><summary style="cursor:pointer;color:var(--navy);font-weight:600">AI prompt and current rules file ${rv.promptCopied ? '(copied to clipboard)' : '(copy the text below)'}</summary><textarea class="copy-area mono" id="promptArea" readonly style="margin-top:8px">${esc(rv.promptText)}</textarea></details>` : ''}
+    </section>
+
+    <section class="card">
+      <h2>App-wide default rule</h2>
+      <p class="hint">This applies to everyone in this folder who has no personal rule below. "Once a month" is the default for a new folder.</p>
+      <div class="toolbar">
+        <label class="checkbox-line">Default: <select data-change="default-rule" data-field="frequency" ${dis}>${optionList(FREQUENCIES, defaults.frequency || DEFAULT_FREQUENCY)}</select></label>
+        <label class="checkbox-line"><input type="checkbox" data-change="default-rule" data-field="noBackToBack" ${defaults.noBackToBack !== false ? 'checked' : ''} ${dis}> No back-to-back services (7 days apart or less)</label>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>People and rules</h2>
+      <p class="hint">Everyone on this folder's team in Planning Center is listed. Changes are made with fixed choices only. Notes are for people and are ignored by the scheduler.</p>
+      <div class="table-wrap">
+        <table class="rules-table">
+          <thead><tr><th>Person</th><th>How often</th><th>Max per month</th><th>Schedule first</th><th>Exempt from rest rules</th><th>Can't share a Sunday with</th><th>Note</th></tr></thead>
+          <tbody>
+            ${roster.map((r) => personRowHtml(r.name)).join('')}
+            ${extraPeople.map((n) => personRowHtml(n)).join('')}
+          </tbody>
+        </table>
+      </div>
+      <h3>Add a person from Planning Center</h3>
+      <p class="hint">Search the team and everyone else in Planning Center. A person who is not on this team can get a rule now, but they must be added to the team in Planning Center before the scheduler can place them.</p>
+      <div class="search-box">
+        <input type="text" id="personSearch" data-input="person-search" value="${esc(rv.searchQuery)}" placeholder="Search Planning Center people by name" ${dis}>
+      </div>
+      <div id="personSearchResults">${searchResultsHtml()}</div>
+    </section>
+
+    <section class="card">
+      <h2>Pair rules</h2>
+      <p class="hint">Two people who should not serve in the same service.</p>
+      ${pairRows ? `<div class="table-wrap"><table class="rules-table"><thead><tr><th>Person</th><th>Person</th><th>Rule</th><th>Note</th><th></th></tr></thead><tbody>${pairRows}</tbody></table></div>` : '<p class="muted">No pair rules yet.</p>'}
+      <div class="toolbar"><button class="btn secondary small" type="button" data-action="add-pair" ${dis}>Add pair rule</button></div>
+    </section>
+
+    <section class="card">
+      <h2>Position rules</h2>
+      <p class="hint">Positions that should not both be filled in the same service.</p>
+      ${posRuleRows ? `<div class="table-wrap"><table class="rules-table"><thead><tr><th>Position</th><th>Position</th><th>Rule</th><th>Note</th><th></th></tr></thead><tbody>${posRuleRows}</tbody></table></div>` : '<p class="muted">No position rules yet.</p>'}
+      <div class="toolbar"><button class="btn secondary small" type="button" data-action="add-position-rule" ${dis}>Add position rule</button></div>
+    </section>
+
+    <section class="card">
+      <details>
+        <summary style="cursor:pointer;color:var(--navy);font-weight:600">Advanced: replacement rules and position preferences</summary>
+        <h3>Replacement rules</h3>
+        <p class="hint">For example: Max Borden replaces Will Vaughan as Worship Leader when available, once a month.</p>
+        ${replacementRows ? `<div class="table-wrap"><table class="rules-table"><thead><tr><th>Replacement</th><th>Replaces</th><th>Position</th><th>Max per month</th><th>When</th><th></th></tr></thead><tbody>${replacementRows}</tbody></table></div>` : '<p class="muted">No replacement rules.</p>'}
+        <div class="toolbar"><button class="btn secondary small" type="button" data-action="add-replacement" ${dis}>Add replacement rule</button></div>
+        <h3>Position preferences (soft)</h3>
+        <p class="hint">Avoid or prefer a person in a position. These are gentle preferences, not hard rules.</p>
+        ${preferenceRows ? `<div class="table-wrap"><table class="rules-table"><thead><tr><th>Person</th><th>Position</th><th>Preference</th><th>Note</th><th></th></tr></thead><tbody>${preferenceRows}</tbody></table></div>` : '<p class="muted">No position preferences.</p>'}
+        <div class="toolbar"><button class="btn secondary small" type="button" data-action="add-preference" ${dis}>Add preference</button></div>
+      </details>
+    </section>
+
+    <section class="card">
+      <details class="import-box" ${rv.importResult ? 'open' : ''}>
+        <summary style="cursor:pointer;color:var(--navy);font-weight:600">Import rules</summary>
+        <p class="hint" style="margin-top:8px">Paste a rules file from an AI (or upload a .json file). The app checks every field, shows what changed, rejects anything it does not recognize, and saves only after you confirm.</p>
+        <input type="file" accept=".json,application/json" data-change="import-file" ${dis}>
+        <textarea class="mono" id="importText" data-input="import-text" placeholder="Paste the rules file JSON here" style="margin-top:8px" ${dis}>${esc(rv.importText || '')}</textarea>
+        <div class="toolbar"><button class="btn secondary" type="button" data-action="check-import" ${dis}>Check file</button></div>
+        <div id="importResultBox">${importResultHtml()}</div>
+      </details>
+    </section>`;
+  $('#main').innerHTML = html;
+}
+
+function updateRulesDirty() {
+  const rv = state.rulesView;
+  const el = $('#rulesDirty');
+  if (!rv || !el) return;
+  el.textContent = JSON.stringify(rv.saved) !== JSON.stringify(rv.edit) ? 'Unsaved changes' : 'No unsaved changes';
+}
+
+async function saveRules(rulesToSave) {
+  const rv = state.rulesView;
+  const v = validateRules(rulesToSave, validationOptions());
+  if (!v.ok) {
+    rv.errors = v.errors;
+    renderRules();
+    toast('Rules were not saved. Fix the items listed.', 'bad');
+    return false;
+  }
+  await state.api.upsert('rules', { folder_id: state.folder.id, rules: v.rules, updated_by: state.email }, 'folder_id');
+  const ruleRows = await state.api.select('rules', `folder_id=eq.${enc(state.folder.id)}&select=*`);
+  const row = ruleRows[0];
+  rv.savedRow = row;
+  rv.saved = clone(row.rules);
+  rv.edit = clone(row.rules);
+  rv.errors = [];
+  rv.importResult = null;
+  rv.importText = '';
+  renderRules();
+  toast(`Rules saved. Version ${row.version}.`);
+  return true;
+}
+
+async function startWithAi() {
+  const rv = state.rulesView;
+  const prompt = buildAiPrompt({
+    folder: state.folder,
+    rules: rv.edit,
+    roster: state.folder.roster || [],
+    pcoPeople: state.pcoPeople || [],
+    positions: allowedPositions(),
+  });
+  rv.promptText = prompt;
+  let copied = false;
+  try {
+    await navigator.clipboard.writeText(prompt);
+    copied = true;
+  } catch (e) {
+    copied = false;
+  }
+  rv.promptCopied = copied;
+  renderRules();
+  toast(copied ? 'Copied the prompt and rules file. Paste it into your AI.' : 'Could not copy automatically. Copy the text from the box that opened.', copied ? '' : 'bad');
+}
+
+function currentOrEmptyRules() {
+  const rv = state.rulesView;
+  return rv.savedRow ? rv.saved : emptyRules(state.folder, { positions: state.folder.positions || [] });
+}
+
+function checkImport() {
+  const rv = state.rulesView;
+  const text = (rv.importText || '').trim();
+  rv.errors = [];
+  if (!text) {
+    rv.importResult = { ok: false, errors: ['Paste a rules file or choose a .json file first.'] };
+    renderRules();
+    return;
+  }
+  const v = validateRules(text, validationOptions());
+  if (!v.ok) {
+    rv.importResult = { ok: false, errors: v.errors };
+    renderRules();
+    return;
+  }
+  rv.importResult = {
+    ok: true,
+    rules: v.rules,
+    warnings: v.warnings,
+    diff: diffRules(currentOrEmptyRules(), v.rules),
+  };
+  renderRules();
+}
+
+// ---------- History tab ----------
+
+async function loadHistory() {
+  $('#main').innerHTML = '<div class="card"><p class="muted">Loading history…</p></div>';
+  const [rows, ruleRows] = await Promise.all([
+    state.api.select('rules_history', `folder_id=eq.${enc(state.folder.id)}&select=*&order=changed_at.desc,id.desc&limit=10`),
+    state.api.select('rules', `folder_id=eq.${enc(state.folder.id)}&select=*`),
+  ]);
+  const current = ruleRows && ruleRows[0] ? ruleRows[0] : null;
+  const entries = (rows || []).map((h, i) => {
+    const newer = i === 0 ? (current ? current.rules : null) : rows[i - 1].rules;
+    return { ...h, changes: diffRules(h.rules, newer) };
+  });
+  state.history = { current, entries };
+  renderHistory();
+}
+
+function renderHistory() {
+  const h = state.history;
+  const editable = canEdit();
+  let html = `<section class="card"><h2>Rule change history — ${esc(state.folder.name)}</h2>
+    <p class="hint">The app keeps the last 10 versions of this folder's rules, with who changed them and what changed. ${h.current ? `Current version: ${h.current.version}${h.current.updated_by ? ` (${esc(h.current.updated_by)})` : ''}.` : ''}</p>`;
+  if (!h.entries.length) {
+    html += '<p class="muted">No saved rules yet, so there is no history.</p>';
+  } else {
+    for (const e of h.entries) {
+      const when = e.changed_at ? new Date(e.changed_at).toLocaleString('en-US', { timeZone: 'America/New_York' }) : '';
+      html += `<div class="card" style="margin-bottom:12px;box-shadow:none">
+        <div class="toolbar" style="margin:0 0 6px"><strong>Version ${e.version}</strong><span class="muted small">saved by ${esc(e.changed_by || 'unknown')} · replaced ${esc(when)}</span><span class="spacer"></span>${editable ? `<button class="btn small secondary" type="button" data-action="restore-history" data-id="${e.id}">Restore this version</button>` : ''}</div>
+        <ul class="diff-list">${e.changes.map((c) => `<li>${esc(c)}</li>`).join('')}</ul>
+      </div>`;
+    }
+  }
+  html += '</section>';
+  $('#main').innerHTML = readOnlyBanner() + html;
+}
+
+// ---------- Access tab (admin) ----------
+
+async function loadAccess() {
+  if (!state.allow.is_admin) {
+    $('#main').innerHTML = '<div class="card"><div class="banner bad">Only admins can open this tab.</div></div>';
+    return;
+  }
+  $('#main').innerHTML = '<div class="card"><p class="muted">Loading access…</p></div>';
+  const [allowRows, folderRows] = await Promise.all([
+    state.api.select('allowlist', 'select=*&order=email.asc'),
+    state.api.select('service_types', 'select=*&order=name.asc'),
+  ]);
+  state.allFolders = folderRows || [];
+  state.access = { allow: (allowRows || []).map((r) => ({ ...r, folders: [...(r.folders || [])] })) };
+  renderHeader();
+  renderAccess();
+}
+
+function renderAccess() {
+  const a = state.access;
+  if (!a) return;
+  const folders = state.allFolders || [];
+  const folderMap = new Map(folders.map((f) => [f.id, f]));
+  let html = `<section class="card"><h2>Folders (Planning Center service types)</h2>
+    <p class="hint">Each service type is a schedulable folder. Turned-on folders are built by the monthly GitHub Action and appear in the folder dropdown. The roster and positions are refreshed by the Action.</p>
+    <div class="table-wrap"><table class="plain"><thead><tr><th>On</th><th>Folder</th><th>Service type id</th><th>Positions found</th><th>Roster</th><th>Last synced</th></tr></thead><tbody>`;
+  for (const f of folders) {
+    const synced = f.last_synced_at ? new Date(f.last_synced_at).toLocaleString('en-US', { timeZone: 'America/New_York' }) : '—';
+    html += `<tr>
+      <td><input type="checkbox" data-change="folder-enabled" data-id="${esc(f.id)}" ${f.enabled ? 'checked' : ''} aria-label="Enable ${esc(f.name)}"></td>
+      <td>${esc(f.name)}</td>
+      <td><code>${esc(f.id)}</code></td>
+      <td>${esc((f.positions || []).join(', ') || '—')}</td>
+      <td class="num">${(f.roster || []).length}</td>
+      <td class="small muted">${esc(synced)}</td>
+    </tr>`;
+  }
+  if (!folders.length) html += '<tr><td colspan="6" class="muted">No folders yet. Run the GitHub Action once to pull service types from Planning Center.</td></tr>';
+  html += '</tbody></table></div></section>';
+
+  html += `<section class="card"><h2>Allowlist</h2>
+    <p class="hint">Only these emails can see anything after Google sign-in. Give each leader a home folder (editable if editor) and the folders they may view. Viewers and other folders open read-only.</p>
+    <div class="table-wrap"><table><thead><tr><th>Email</th><th>Role</th><th>Admin</th><th>Folders they can see</th><th>Home folder</th><th>Active</th><th></th></tr></thead><tbody>`;
+  for (const row of a.allow) {
+    const folderChecks = folders
+      .map((f) => `<label class="checkbox-line" style="white-space:nowrap"><input type="checkbox" data-change="allow-folder" data-email="${esc(row.email)}" data-folder="${esc(f.id)}" ${row.folders.includes(f.id) ? 'checked' : ''}> ${esc(f.name)}</label>`)
+      .join('');
+    const homeOptions = optionList(folders.map((f) => ({ value: f.id, label: f.name })), row.home_folder || '', 'First enabled folder');
+    html += `<tr data-allow-row="${esc(row.email)}">
+      <td><strong>${esc(row.email)}</strong></td>
+      <td><select data-change="allow-field" data-email="${esc(row.email)}" data-field="role">
+        <option value="editor" ${row.role === 'editor' ? 'selected' : ''}>Editor</option>
+        <option value="viewer" ${row.role === 'viewer' ? 'selected' : ''}>Viewer</option>
+      </select></td>
+      <td><input type="checkbox" data-change="allow-field" data-email="${esc(row.email)}" data-field="is_admin" ${row.is_admin ? 'checked' : ''}></td>
+      <td>${folderChecks || '<span class="muted">No folders yet.</span>'}</td>
+      <td><select data-change="allow-field" data-email="${esc(row.email)}" data-field="home_folder">${homeOptions}</select></td>
+      <td><input type="checkbox" data-change="allow-field" data-email="${esc(row.email)}" data-field="active" ${row.active ? 'checked' : ''}></td>
+      <td style="white-space:nowrap">
+        <button class="btn small" type="button" data-action="save-allow" data-email="${esc(row.email)}">Save</button>
+        <button class="btn small danger" type="button" data-action="delete-allow" data-email="${esc(row.email)}">Remove</button>
+      </td>
+    </tr>`;
+  }
+  html += '</tbody></table></div>';
+  html += `<h3>Add a leader</h3>
+    <div class="toolbar">
+      <input type="email" id="newAllowEmail" placeholder="name@example.com" aria-label="New leader email">
+      <select id="newAllowRole" aria-label="New leader role"><option value="editor">Editor</option><option value="viewer">Viewer</option></select>
+      <label class="checkbox-line"><input type="checkbox" id="newAllowAdmin"> Admin</label>
+      <button class="btn" type="button" data-action="add-allow">Add to allowlist</button>
+    </div>
+    <p class="hint">After adding, tick the folders they can see, choose their home folder and press Save on their row.</p>
+  </section>
+  <footer class="page-foot">Admins can see every folder and manage the allowlist. Folders not in a leader's list are hidden from them.</footer>`;
+  void folderMap;
+  $('#main').innerHTML = html;
+}
+
+// ---------- Event handlers ----------
+
+async function onClick(e) {
+  const el = e.target.closest('[data-action]');
+  if (!el) return;
+  const action = el.dataset.action;
+  try {
+    // Schedule
+    if (action === 'go-rules') {
+      state.tab = 'rules';
+      await showTab();
+      return;
+    }
+    if (action === 'copy-table') {
+      const s = state.sched;
+      const text = scheduleToText(s.data, s.schedule);
+      try {
+        await navigator.clipboard.writeText(text);
+        toast('Copied the schedule table.');
+      } catch (err) {
+        const ta = $('#copyArea');
+        if (ta) {
+          ta.focus();
+          ta.select();
+          toast('Select the text in the copy-ready box and copy it.', 'bad');
+        }
+      }
+      return;
+    }
+    if (action === 'save-schedule') {
+      const s = state.sched;
+      if (!canEdit()) return;
+      await state.api.update('schedules', `folder_id=eq.${enc(state.folder.id)}&month=eq.${enc(state.month)}`, {
+        manual_edits: s.schedule,
+        updated_at: new Date().toISOString(),
+      });
+      s.row.manual_edits = clone(s.schedule);
+      s.dirty = false;
+      updateScheduleResults();
+      toast('Schedule changes saved.');
+      return;
+    }
+    if (action === 'reset-schedule') {
+      if (!canEdit()) return;
+      await state.api.update('schedules', `folder_id=eq.${enc(state.folder.id)}&month=eq.${enc(state.month)}`, { manual_edits: null });
+      await loadSchedule();
+      toast('Reset to the generated proposal.');
+      return;
+    }
+
+    // Rules
+    if (action === 'save-rules') {
+      if (!canEdit()) return;
+      await saveRules(state.rulesView.edit);
+      return;
+    }
+    if (action === 'start-ai') {
+      await startWithAi();
+      return;
+    }
+    if (action === 'add-pair') {
+      const rv = state.rulesView;
+      rv.edit.pairs = rv.edit.pairs || [];
+      rv.edit.pairs.push({ people: ['', ''], rule: 'never_together', note: '' });
+      renderRules();
+      return;
+    }
+    if (action === 'remove-pair') {
+      state.rulesView.edit.pairs.splice(Number(el.dataset.index), 1);
+      renderRules();
+      return;
+    }
+    if (action === 'add-position-rule') {
+      const rv = state.rulesView;
+      rv.edit.positionRules = rv.edit.positionRules || [];
+      rv.edit.positionRules.push({ rule: 'never_same_sunday', positions: ['', ''], note: '' });
+      renderRules();
+      return;
+    }
+    if (action === 'remove-position-rule') {
+      state.rulesView.edit.positionRules.splice(Number(el.dataset.index), 1);
+      renderRules();
+      return;
+    }
+    if (action === 'add-replacement') {
+      const rv = state.rulesView;
+      rv.edit.replacements = rv.edit.replacements || [];
+      rv.edit.replacements.push({ for: '', by: '', position: '', when: 'when_available', maxPerMonth: 1, note: '' });
+      renderRules();
+      return;
+    }
+    if (action === 'remove-replacement') {
+      state.rulesView.edit.replacements.splice(Number(el.dataset.index), 1);
+      renderRules();
+      return;
+    }
+    if (action === 'add-preference') {
+      const rv = state.rulesView;
+      rv.edit.preferences = rv.edit.preferences || [];
+      rv.edit.preferences.push({ person: '', position: '', preference: 'avoid', note: '' });
+      renderRules();
+      return;
+    }
+    if (action === 'remove-preference') {
+      state.rulesView.edit.preferences.splice(Number(el.dataset.index), 1);
+      renderRules();
+      return;
+    }
+    if (action === 'add-person') {
+      const name = el.dataset.name;
+      const rv = state.rulesView;
+      if (!rv.edit.people[name]) rv.edit.people[name] = { onTeam: false };
+      rv.searchQuery = '';
+      renderRules();
+      toast(`Added ${name}. Add them to this team in Planning Center so they show up automatically next time.`);
+      return;
+    }
+    if (action === 'check-import') {
+      checkImport();
+      return;
+    }
+    if (action === 'confirm-import') {
+      const rv = state.rulesView;
+      if (!rv.importResult || !rv.importResult.ok) return;
+      await saveRules(rv.importResult.rules);
+      return;
+    }
+    if (action === 'cancel-import') {
+      const rv = state.rulesView;
+      rv.importResult = null;
+      rv.importText = '';
+      renderRules();
+      return;
+    }
+
+    // History
+    if (action === 'restore-history') {
+      if (!canEdit()) return;
+      const entry = state.history.entries.find((x) => String(x.id) === String(el.dataset.id));
+      if (!entry) return;
+      const v = validateRules(entry.rules, validationOptions());
+      if (!v.ok) {
+        toast('That old version cannot be restored: ' + v.errors[0], 'bad');
+        return;
+      }
+      await state.api.upsert('rules', { folder_id: state.folder.id, rules: v.rules, updated_by: state.email }, 'folder_id');
+      toast(`Restored version ${entry.version} as a new version.`);
+      await loadHistory();
+      return;
+    }
+
+    // Access
+    if (action === 'save-allow') {
+      const row = state.access.allow.find((r) => r.email === el.dataset.email);
+      if (!row) return;
+      await state.api.upsert(
+        'allowlist',
+        { email: row.email, role: row.role, is_admin: !!row.is_admin, folders: row.folders, home_folder: row.home_folder || null, active: !!row.active },
+        'email'
+      );
+      toast(`Saved ${row.email}.`);
+      return;
+    }
+    if (action === 'delete-allow') {
+      const email = el.dataset.email;
+      if (!confirm(`Remove ${email} from the allowlist? They will see nothing after their next sign-in.`)) return;
+      await state.api.delete('allowlist', `email=eq.${enc(email)}`);
+      await loadAccess();
+      toast(`Removed ${email}.`);
+      return;
+    }
+    if (action === 'add-allow') {
+      const emailEl = $('#newAllowEmail');
+      const email = (emailEl.value || '').trim().toLowerCase();
+      if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
+        toast('Enter a valid email address.', 'bad');
+        return;
+      }
+      if (state.access.allow.some((r) => r.email === email)) {
+        toast('That email is already on the allowlist.', 'bad');
+        return;
+      }
+      const row = {
+        email,
+        role: $('#newAllowRole').value || 'editor',
+        is_admin: $('#newAllowAdmin').checked,
+        folders: [],
+        home_folder: null,
+        active: true,
+      };
+      await state.api.upsert('allowlist', row, 'email');
+      await loadAccess();
+      toast(`Added ${email}. Now pick their folders and press Save on their row.`);
+      return;
+    }
+  } catch (err) {
+    toast(err && err.message ? err.message : String(err), 'bad');
+  }
+}
+
+async function onChange(e) {
+  const el = e.target;
+  const change = el.dataset.change;
+  if (!change) return;
+  try {
+    if (change === 'slot') {
+      const s = state.sched;
+      if (!canEdit() || !s || !s.row) return;
+      const { row, pos, slot } = el.dataset;
+      if (!s.schedule[row]) s.schedule[row] = {};
+      const arr = (s.schedule[row][pos] || []).slice();
+      while (arr.length < Number(slot) + 1) arr.push('');
+      arr[Number(slot)] = el.value;
+      s.schedule[row][pos] = arr.filter(Boolean);
+      s.dirty = true;
+      updateScheduleResults();
+      return;
+    }
+
+    if (change === 'default-rule') {
+      const rv = state.rulesView;
+      if (!canEdit()) return;
+      rv.edit.defaults = rv.edit.defaults || { frequency: DEFAULT_FREQUENCY, noBackToBack: true };
+      if (el.dataset.field === 'frequency') rv.edit.defaults.frequency = el.value;
+      if (el.dataset.field === 'noBackToBack') rv.edit.defaults.noBackToBack = el.checked;
+      renderRules();
+      return;
+    }
+
+    if (change === 'person-field') {
+      const rv = state.rulesView;
+      if (!canEdit()) return;
+      const name = el.dataset.person;
+      const field = el.dataset.field;
+      const rule = rv.edit.people[name] ? { ...rv.edit.people[name] } : {};
+      if (field === 'frequency') {
+        if (el.value) rule.frequency = el.value;
+        else delete rule.frequency;
+      } else if (field === 'maxPerMonth') {
+        if (el.value) rule.maxPerMonth = Number(el.value);
+        else delete rule.maxPerMonth;
+      } else if (field === 'priority' || field === 'exemptRest') {
+        if (el.checked) rule[field] = true;
+        else delete rule[field];
+      }
+      rv.edit.people[name] = rule;
+      if (field === 'frequency') renderRules();
+      else updateRulesDirty();
+      return;
+    }
+
+    if (change === 'share') {
+      const rv = state.rulesView;
+      if (!canEdit()) return;
+      const name = el.dataset.person;
+      const other = el.dataset.other;
+      const rule = rv.edit.people[name] ? { ...rv.edit.people[name] } : {};
+      const list = new Set(rule.cannotShareSundayWith || []);
+      if (el.checked) list.add(other);
+      else list.delete(other);
+      if (list.size) rule.cannotShareSundayWith = [...list];
+      else delete rule.cannotShareSundayWith;
+      rv.edit.people[name] = rule;
+      renderRules();
+      return;
+    }
+
+    if (change === 'pair-field') {
+      const rv = state.rulesView;
+      const i = Number(el.dataset.index);
+      const p = rv.edit.pairs[i];
+      if (!p) return;
+      const field = el.dataset.field;
+      if (field === 'rule') p.rule = el.value;
+      else {
+        p.people = [p.people[0] || '', p.people[1] || ''];
+        p.people[field === 'a' ? 0 : 1] = el.value;
+      }
+      updateRulesDirty();
+      return;
+    }
+
+    if (change === 'position-rule-field') {
+      const rv = state.rulesView;
+      const i = Number(el.dataset.index);
+      const p = rv.edit.positionRules[i];
+      if (!p) return;
+      const field = el.dataset.field;
+      if (field === 'rule') p.rule = el.value;
+      else {
+        p.positions = [p.positions[0] || '', p.positions[1] || ''];
+        p.positions[field === 'pa' ? 0 : 1] = el.value;
+      }
+      updateRulesDirty();
+      return;
+    }
+
+    if (change === 'replacement-field') {
+      const rv = state.rulesView;
+      const r = rv.edit.replacements[Number(el.dataset.index)];
+      if (!r) return;
+      const field = el.dataset.field;
+      r[field] = field === 'maxPerMonth' ? Number(el.value) : el.value;
+      updateRulesDirty();
+      return;
+    }
+
+    if (change === 'preference-field') {
+      const rv = state.rulesView;
+      const p = rv.edit.preferences[Number(el.dataset.index)];
+      if (!p) return;
+      p[el.dataset.field] = el.value;
+      updateRulesDirty();
+      return;
+    }
+
+    if (change === 'import-file') {
+      const rv = state.rulesView;
+      const file = el.files && el.files[0];
+      if (!file) return;
+      const text = await file.text();
+      rv.importText = text;
+      const ta = $('#importText');
+      if (ta) ta.value = text;
+      rv.importResult = null;
+      const box = $('#importResultBox');
+      if (box) box.innerHTML = '';
+      toast(`Loaded ${file.name}. Press Check file.`);
+      return;
+    }
+
+    if (change === 'folder-enabled') {
+      const id = el.dataset.id;
+      await state.api.update('service_types', `id=eq.${enc(id)}`, { enabled: el.checked });
+      const f = state.allFolders.find((x) => x.id === id);
+      if (f) f.enabled = el.checked;
+      if (state.folder && state.folder.id === id) state.folder.enabled = el.checked;
+      renderHeader();
+      toast(`${f ? f.name : 'Folder'} ${el.checked ? 'turned on' : 'turned off'}.`);
+      return;
+    }
+
+    if (change === 'allow-field') {
+      const row = state.access.allow.find((r) => r.email === el.dataset.email);
+      if (!row) return;
+      const field = el.dataset.field;
+      if (field === 'role') row.role = el.value;
+      else if (field === 'home_folder') row.home_folder = el.value || null;
+      else row[field] = el.checked;
+      return;
+    }
+
+    if (change === 'allow-folder') {
+      const row = state.access.allow.find((r) => r.email === el.dataset.email);
+      if (!row) return;
+      const fid = el.dataset.folder;
+      const set = new Set(row.folders || []);
+      if (el.checked) set.add(fid);
+      else set.delete(fid);
+      row.folders = [...set];
+      return;
+    }
+  } catch (err) {
+    toast(err && err.message ? err.message : String(err), 'bad');
+  }
+}
+
+function onInput(e) {
+  const el = e.target;
+  const input = el.dataset.input;
+  if (!input) return;
+  const rv = state.rulesView;
+  if (!rv) return;
+  if (input === 'person-note') {
+    const name = el.dataset.person;
+    const rule = rv.edit.people[name] ? { ...rv.edit.people[name] } : {};
+    if (el.value.trim()) rule.note = el.value;
+    else delete rule.note;
+    rv.edit.people[name] = rule;
+    updateRulesDirty();
+    return;
+  }
+  if (input === 'pair-note') {
+    const p = rv.edit.pairs[Number(el.dataset.index)];
+    if (p) p.note = el.value;
+    updateRulesDirty();
+    return;
+  }
+  if (input === 'position-rule-note') {
+    const p = rv.edit.positionRules[Number(el.dataset.index)];
+    if (p) p.note = el.value;
+    updateRulesDirty();
+    return;
+  }
+  if (input === 'preference-note') {
+    const p = rv.edit.preferences[Number(el.dataset.index)];
+    if (p) p.note = el.value;
+    updateRulesDirty();
+    return;
+  }
+  if (input === 'preference-field-text') return;
+  if (input === 'person-search') {
+    rv.searchQuery = el.value;
+    const box = $('#personSearchResults');
+    if (box) box.innerHTML = searchResultsHtml();
+    return;
+  }
+  if (input === 'import-text') {
+    rv.importText = el.value;
+    rv.importResult = null;
+    const box = $('#importResultBox');
+    if (box) box.innerHTML = '';
+  }
+}
+
+// ---------- Boot ----------
+
+async function boot() {
+  if (!CONFIG.SUPABASE_URL || !CONFIG.SUPABASE_ANON_KEY) {
+    gate(setupHtml());
+    return;
+  }
+  state.api = new SupabaseClient(CONFIG.SUPABASE_URL, CONFIG.SUPABASE_ANON_KEY);
+  state.api.captureRedirect();
+  state.api.loadSession();
+  const authError = state.api.takeAuthError();
+  if (!state.api.session) {
+    gate(signInHtml(authError));
+    wireGate();
+    return;
+  }
+  try {
+    const session = await state.api.ensureSession();
+    if (!session) {
+      gate(signInHtml('Your session expired. Sign in again.'));
+      wireGate();
+      return;
+    }
+    const user = await state.api.user();
+    if (!user || !user.email) {
+      await state.api.signOut();
+      gate(signInHtml('Could not read your Google account email. Sign in again.'));
+      wireGate();
+      return;
+    }
+    state.email = String(user.email).toLowerCase();
+    const rows = await state.api.select('allowlist', `email=eq.${enc(state.email)}&active=eq.true&select=*`);
+    if (!rows || !rows.length) {
+      gate(notAllowedHtml());
+      wireGate();
+      return;
+    }
+    state.allow = rows[0];
+    state.allFolders = (await state.api.select('service_types', 'select=*&order=name.asc')) || [];
+    const allowed = allowedFolders();
+    if (!allowed.length) {
+      gate(`<h1>No folders yet</h1><p>Your account is on the allowlist, but no folders are assigned yet. Ask Will to add a folder to your allowlist row in the Access tab.</p><div class="g-actions"><button class="btn secondary" id="gateSignOut" type="button">Sign out</button></div>`);
+      wireGate();
+      return;
+    }
+    state.month = currentMonth();
+    const params = new URLSearchParams(location.search);
+    if (params.get('month') && /^\d{4}-\d{2}$/.test(params.get('month'))) state.month = params.get('month');
+    if (params.get('tab')) state.tab = params.get('tab');
+    const home = allowed.find((f) => f.id === homeFolderId()) || allowed[0];
+    state.folder = home;
+    if (params.get('folder') && allowed.some((f) => f.id === params.get('folder'))) {
+      state.folder = allowed.find((f) => f.id === params.get('folder'));
+    }
+    try { parseMonth(state.month); } catch (e) { state.month = currentMonth(); }
+    showApp();
+    initShell();
+    await showTab();
+  } catch (err) {
+    gate(`<h1>Could not open the app</h1><p>${esc(err && err.message ? err.message : String(err))}</p><div class="g-actions"><button class="btn" id="gateRetry" type="button">Try again</button></div>`);
+    wireGate();
+  }
+}
+
+boot();
