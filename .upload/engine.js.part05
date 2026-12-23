@@ -1,0 +1,189 @@
+          `${person} is scheduled on ${row.label} (${posText}) and also has ${c.serviceTypeName}${c.position ? ` (${c.position})` : ''} that day${commitTimeText(c)}. It does not overlap this folder's service times, but review it before entering the schedule.`,
+          { row: row.key, date: row.date, person, position: posText }
+        );
+      }
+      for (const c of a.potentialConflicts || []) {
+        add(
+          'attention',
+          'Possible commitment conflict',
+          `${person} is scheduled on ${row.label} (${posText}) and has a ${c.serviceTypeName} commitment${c.position ? ` (${c.position})` : ''} on the same day with no service times. Review before entering the schedule.`,
+          { row: row.key, date: row.date, person, position: posText }
+        );
+      }
+    }
+  }
+
+  // Frequency, caps and rotation
+  for (const person of ctx.people) {
+    const rule = ctx.personRules[person];
+    const served = servedByPerson[person] || [];
+    const n = served.length;
+    if (rule.frequency === 'never' && n > 0) {
+      add('critical', 'Rule: never', `${person} is scheduled ${n} time${n === 1 ? '' : 's'} in ${ctx.monthLabel}, but the rule says never.`, { person });
+    }
+    const explicitCap = rule.maxPerMonth != null ? rule.maxPerMonth : rule.frequency === 'once_a_month' ? 1 : null;
+    if (explicitCap != null && n > explicitCap) {
+      add(
+        'critical',
+        'Monthly maximum exceeded',
+        `${person} is scheduled ${n} times in ${ctx.monthLabel}. The rule allows at most ${explicitCap} time${explicitCap === 1 ? '' : 's'}.`,
+        { person }
+      );
+    }
+    if (rule.frequency === 'every_other_week' && ctx.rotation[person]) {
+      const rot = ctx.rotation[person];
+      const expected = rot.expectedKeys;
+      const outside = served.filter((k) => !expected.includes(k));
+      for (const key of outside) {
+        const row = rows.find((r) => r.key === key);
+        add('attention', 'Rotation', `${row ? row.date : key}: ${person} is scheduled outside their every-other-week rotation.`, { person, date: row ? row.date : undefined });
+      }
+      for (const key of expected) {
+        if (served.includes(key)) continue;
+        const row = rows.find((r) => r.key === key);
+        add(
+          'attention',
+          'Rotation',
+          `${row ? row.date : key}: ${person} is not on their every-other-week rotation.${row && isHardBlocked(ctx, person, row.date) ? ' They are blocked or have a conflict that service.' : ''}`,
+          { person, date: row ? row.date : undefined }
+        );
+      }
+      if (expected.length && n === 0) {
+        add('attention', 'Rotation', `${person} is not scheduled in ${ctx.monthLabel}; their every-other-week rotation was not honored.`, { person });
+      }
+    }
+    if (rule.frequency !== 'never' && explicitCap == null && n >= 3) {
+      if (rule.exemptRest || rule.frequency === 'every_week') {
+        add('note', 'Weekly role', `${person} has ${n} assignments in ${ctx.monthLabel}; this is expected for a weekly role.`, { person });
+      } else {
+        add('attention', 'More than two assignments', `${person} has ${n} assignments in ${ctx.monthLabel}. Three or more should be avoided unless necessary.`, { person });
+      }
+    }
+    // Rotation over cap for every_other_week is already reported above; skip duplicate cap noise.
+    void totals;
+  }
+
+  // Back-to-back services (7 days apart or less), including month boundaries
+  const canUseRest = (person) => {
+    const r = ctx.personRules[person];
+    return r && ctx.defaults.noBackToBack && !r.exemptRest && r.frequency !== 'every_week' && r.frequency !== 'every_other_week';
+  };
+  const flagPair = (person, d1, d2, note) => {
+    add(
+      'attention',
+      'Back-to-back services',
+      `${person} is scheduled on consecutive services: ${d1} and ${d2}${note ? ` (${note})` : ''}.`,
+      { person, date: d2 }
+    );
+  };
+  for (let i = 0; i < rows.length - 1; i++) {
+    const r1 = rows[i];
+    const r2 = rows[i + 1];
+    if (diffDays(r1.date, r2.date) > 7) continue;
+    const set1 = new Set((dayPeopleByRow[r1.key] || new Map()).keys());
+    const set2 = new Set((dayPeopleByRow[r2.key] || new Map()).keys());
+    for (const person of ctx.people) {
+      if (!canUseRest(person)) continue;
+      if (set1.has(person) && set2.has(person)) flagPair(person, r1.date, r2.date, '');
+    }
+  }
+  if (rows.length && ctx.prevLastRow && diffDays(ctx.prevLastRow.date, rows[0].date) <= 7) {
+    const firstSet = new Set((dayPeopleByRow[rows[0].key] || new Map()).keys());
+    for (const person of ctx.prevLastRow.people || []) {
+      if (!canUseRest(person)) continue;
+      if (firstSet.has(person)) flagPair(person, ctx.prevLastRow.date, rows[0].date, `across the ${ctx.prevMonthLabel} boundary`);
+    }
+  }
+  if (rows.length && ctx.nextFirstRow && diffDays(rows[rows.length - 1].date, ctx.nextFirstRow.date) <= 7) {
+    const lastSet = new Set((dayPeopleByRow[rows[rows.length - 1].key] || new Map()).keys());
+    for (const person of ctx.nextFirstRow.people || []) {
+      if (!canUseRest(person)) continue;
+      if (lastSet.has(person)) flagPair(person, rows[rows.length - 1].date, ctx.nextFirstRow.date, `across the ${ctx.nextMonthLabel} boundary; the next date is already in Planning Center`);
+    }
+  }
+
+  // Soft position preferences
+  for (const row of rows) {
+    const slots = schedule[row.key] || {};
+    for (const pref of ctx.rules.preferences || []) {
+      if (pref.preference !== 'avoid') continue;
+      if (!ctx.people.includes(pref.person)) continue;
+      if (slotNames(ctx, slots, pref.position).includes(pref.person)) {
+        add(
+          'attention',
+          'Position preference',
+          `${row.date}: ${pref.person} is on ${pref.position}. ${pref.note || 'This position should be avoided when possible.'}`,
+          { row: row.key, date: row.date, person: pref.person, position: pref.position }
+        );
+      }
+    }
+  }
+
+  // Replacement rules, e.g. Max Borden replaces Will Vaughan once a month when available.
+  for (const rep of ctx.rules.replacements || []) {
+    if (!ctx.people.includes(rep.by) || !ctx.positions.includes(rep.position)) continue;
+    const usedRows = rows.filter((r) => slotNames(ctx, schedule[r.key], rep.position).includes(rep.by));
+    const max = rep.maxPerMonth || 1;
+    if (usedRows.length > max) {
+      add(
+        'attention',
+        'Replacement rule',
+        `${rep.by} is scheduled as ${rep.position} ${usedRows.length} times in ${ctx.monthLabel}. They usually replace ${rep.for} up to ${max} time${max === 1 ? '' : 's'} a month.`,
+        { person: rep.by }
+      );
+    } else if (usedRows.length === 0) {
+      const eligible = rows.find((r) => {
+        if (!allowedOnRow(ctx, rep.by, r) || isHardBlocked(ctx, rep.by, r.date)) return false;
+        const ex = (ctx.existingSlots || {})[r.key] || {};
+        const pinnedElsewhere = ctx.positions.some((p) => p !== rep.position && (ex[p] || []).includes(rep.by));
+        if (pinnedElsewhere) return false;
+        return true;
+      });
+      if (eligible) {
+        add(
+          'attention',
+          'Replacement rule',
+          `${rep.by} is available this month but is not scheduled to replace ${rep.for} as ${rep.position}. They usually replace ${rep.for} once a month when available (for example on ${eligible.date}).`,
+          { person: rep.by, date: eligible.date, position: rep.position }
+        );
+      } else {
+        add('note', 'Replacement rule', `${rep.by} has no available service in ${ctx.monthLabel} to replace ${rep.for}.`, { person: rep.by });
+      }
+    }
+  }
+
+  // Workload
+  const workload = ctx.people.map((person) => {
+    const posMap = positionsByPerson[person] || {};
+    const posParts = [];
+    const posOrder = [...ctx.positions, ...Object.keys(posMap).filter((p) => !ctx.positions.includes(p))];
+    for (const p of posOrder) {
+      if (posMap[p]) posParts.push(posMap[p] > 1 ? `${p} ×${posMap[p]}` : p);
+    }
+    return {
+      person,
+      previous: ctx.prevWorkload[person] || 0,
+      proposed: totals[person] || 0,
+      services: (servedByPerson[person] || []).length,
+      positions: posParts.join(', ') || '—',
+      positionsMap: posMap,
+      previousPositions: (ctx.prevPositions && ctx.prevPositions[person]) || {},
+      frequency: ctx.personRules[person].frequency,
+    };
+  });
+
+  // Recommendation
+  const heavy = workload.filter((w) => w.services >= 3 && !ctx.personRules[w.person].exemptRest && !['every_week', 'every_other_week'].includes(w.frequency));
+  const zero = workload.filter((w) => w.proposed === 0);
+  const once = workload.filter((w) => w.proposed === 1);
+  const maxNonWeekly = workload
+    .filter((w) => !ctx.personRules[w.person].exemptRest && !['every_week', 'every_other_week'].includes(w.frequency))
+    .reduce((m, w) => Math.max(m, w.services), 0);
+  const critical = violations.filter((v) => v.severity === 'critical');
+  const attention = violations.filter((v) => v.severity === 'attention');
+  const points = [];
+  if (!heavy.length) {
+    points.push(`The schedule is reasonably balanced. Nobody outside weekly roles is above ${Math.max(1, maxNonWeekly)} service${maxNonWeekly > 1 ? 's' : ''}, and everyone on the team is used at most twice.`);
+  } else {
+    points.push(`Workload needs attention: ${heavy.map((w) => `${w.person} (${w.services})`).join(', ')} ${heavy.length === 1 ? 'has' : 'have'} three or more assignments this month.`);
+  }
