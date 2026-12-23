@@ -18,6 +18,7 @@ import {
   monthRange,
 } from './dates.js';
 import { matchName, normalizeName } from './rules.js';
+import { isAvPosition } from './av.js';
 
 const TZ = 'America/New_York';
 
@@ -148,9 +149,9 @@ export function emptyDayInfo() {
 
 // ---------- Rule state ----------
 
-function deriveRuleState(rules, people, rosterPositions, rows, prevLastRow) {
+function deriveRuleState(rules, people, rosterPositions, rows, prevLastRow, ignoreAv = false) {
   const r = rules || {};
-  const positions = (r.positions || []).map(normalizeName).filter(Boolean);
+  const positions = (r.positions || []).map(normalizeName).filter(Boolean).filter((p) => !(ignoreAv && isAvPosition(p)));
   const requiredPositions = (r.requiredPositions || positions).filter((p) => positions.includes(p));
   const slotsPerPosition = {};
   for (const [pos, n] of Object.entries(r.slotsPerPosition || {})) {
@@ -245,13 +246,17 @@ export function matchesIgnoredAssignment(patterns, assignment) {
 
 // ---------- Context ----------
 
-function planMembers(plan) {
-  return (plan.members || []).filter((m) => !isDeclined(m.status) && !isShadowPosition(m.position));
+function planMembers(plan, ignoreAv = false) {
+  return (plan.members || []).filter(
+    (m) => !isDeclined(m.status) && !isShadowPosition(m.position) && !(ignoreAv && isAvPosition(m.position))
+  );
 }
 
 export function buildContext(input) {
   const folder = input.folder || { id: '', name: '' };
   const month = input.month;
+  const ignoreAv = !!(input.ignoreAv != null ? input.ignoreAv : folder.ignore_av);
+  const members = (plan) => planMembers(plan, ignoreAv);
   parseMonth(month);
   const rules = input.rules || {};
   const plans = Array.isArray(input.plans) ? input.plans : [];
@@ -319,7 +324,7 @@ export function buildContext(input) {
     const key = String(plan.id);
     const list = [];
     const slots = {};
-    for (const m of planMembers(plan)) {
+    for (const m of members(plan)) {
       const name = canonicalPerson(m.name);
       const pos = normalizeName(m.position);
       list.push({
@@ -339,7 +344,7 @@ export function buildContext(input) {
   }
 
   function positionsList() {
-    return (rules.positions || []).map(normalizeName).filter(Boolean);
+    return (rules.positions || []).map(normalizeName).filter(Boolean).filter((p) => !(ignoreAv && isAvPosition(p)));
   }
 
   // Assignments a person ignores (for example a Cabin team assignment) do not
@@ -356,7 +361,7 @@ export function buildContext(input) {
     prevPositions[p] = {};
   }
   for (const plan of prevPlans) {
-    for (const m of planMembers(plan)) {
+    for (const m of members(plan)) {
       const name = canonicalPerson(m.name);
       if (!rosterSet.has(name)) continue;
       if (matchesIgnoredAssignment(ignoreByPerson[name], { teamName: m.teamName, position: m.position })) continue;
@@ -371,7 +376,7 @@ export function buildContext(input) {
     ? {
         date: prevLastPlan.date,
         title: prevLastPlan.title || '',
-        people: uniq(planMembers(prevLastPlan).map((m) => canonicalPerson(m.name)).filter(Boolean)),
+        people: uniq(members(prevLastPlan).map((m) => canonicalPerson(m.name)).filter(Boolean)),
       }
     : null;
   const nextFirstPlan = nextPlans.length ? nextPlans[0] : null;
@@ -379,11 +384,11 @@ export function buildContext(input) {
     ? {
         date: nextFirstPlan.date,
         title: nextFirstPlan.title || '',
-        people: uniq(planMembers(nextFirstPlan).map((m) => canonicalPerson(m.name)).filter(Boolean)),
+        people: uniq(members(nextFirstPlan).map((m) => canonicalPerson(m.name)).filter(Boolean)),
       }
     : null;
 
-  const derived = deriveRuleState(rules, people, rosterPositions, rows, prevLastRow);
+  const derived = deriveRuleState(rules, people, rosterPositions, rows, prevLastRow, ignoreAv);
 
   const availability = {};
   for (const p of people) availability[p] = {};
@@ -474,6 +479,7 @@ export function buildContext(input) {
     prevMonthLabel: monthLabel(prev),
     nextMonthLabel: monthLabel(next),
     folder: { id: String(folder.id || ''), name: folder.name || '' },
+    ignoreAv,
     rules,
     rows,
     roster,
@@ -496,28 +502,33 @@ export function buildContext(input) {
 
 // Rebuild a live context from a stored proposal and the folder's current rules,
 // so dropdown edits are checked against the current rules.
-export function hydrateContext(output, rulesOverride) {
+export function hydrateContext(output, rulesOverride, options = {}) {
   const c = output.context || {};
   const rules = rulesOverride || output.rules || c.rules || {};
   const rows = output.rows || [];
   const rosterPositions = {};
   for (const r of c.roster || []) rosterPositions[r.name] = (r.positions || []).slice();
   const people = c.people || [];
-  const derived = deriveRuleState(rules, people, rosterPositions, rows, c.prevLastRow || null);
-  // Previous-month workload without assignments the person ignores.
+  const ignoreAv = options && options.ignoreAv != null
+    ? !!options.ignoreAv
+    : !!(c.ignoreAv != null ? c.ignoreAv : ((output.folder || {}).ignore_av));
+  const derived = deriveRuleState(rules, people, rosterPositions, rows, c.prevLastRow || null, ignoreAv);
+  // Previous-month workload without assignments the person ignores and without
+  // AV positions when this folder ignores AV.
   const prevWorkload = { ...(c.prevWorkload || {}) };
   for (const [person, posMap] of Object.entries(c.prevPositions || {})) {
     const patterns = (derived.personRules[person] || {}).ignoreOtherAssignments || [];
-    if (!patterns.length) continue;
     let removed = 0;
     for (const [pos, n] of Object.entries(posMap || {})) {
-      if (matchesIgnoredAssignment(patterns, { position: pos })) removed += n || 0;
+      if (ignoreAv && isAvPosition(pos)) removed += n || 0;
+      else if (patterns.length && matchesIgnoredAssignment(patterns, { position: pos })) removed += n || 0;
     }
     if (removed) prevWorkload[person] = Math.max(0, (prevWorkload[person] || 0) - removed);
   }
   return {
     ...c,
     ...derived,
+    ignoreAv,
     prevWorkload,
     rules,
     rows,
@@ -1328,6 +1339,7 @@ function serializeContext(ctx) {
     existingSlots: ctx.existingSlots,
     sourceCounts: ctx.sourceCounts,
     notes: ctx.notes,
+    ignoreAv: !!ctx.ignoreAv,
     rules: ctx.rules,
   };
 }

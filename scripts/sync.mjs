@@ -14,6 +14,7 @@ import { PcoClient } from './pco.mjs';
 import { buildProposal } from '../engine/engine.js';
 import { computeFolderAssignments } from '../engine/folders.js';
 import { buildFolderTree } from '../engine/campus.js';
+import { avIgnoreSeed } from '../engine/av.js';
 import { greerRulesForFolder, emptyRules, migrateRules, isGreerAdultFolder } from '../engine/rules.js';
 import {
   defaultPlanMonth,
@@ -194,6 +195,7 @@ async function main() {
           folder_name: t.folder_name,
           folder_path: t.folder_path,
           pco_campus: t.pco_campus,
+          ignore_av: avIgnoreSeed(t.name),
         })),
         'id'
       );
@@ -214,7 +216,7 @@ async function main() {
     }
     folders = await db.get('service_types?select=*&order=name.asc');
   } else {
-    folders = pcoTypes.map((t) => ({ ...t, enabled: isGreerAdultFolder(t.name), roster: [], positions: [] }));
+    folders = pcoTypes.map((t) => ({ ...t, enabled: isGreerAdultFolder(t.name), ignore_av: avIgnoreSeed(t.name), roster: [], positions: [] }));
   }
 
   const targets = folders.filter((f) => {
@@ -431,7 +433,8 @@ async function main() {
     // 7. Build the proposal.
     const proposal = buildProposal({
       month,
-      folder: { id: serviceTypeId, name: folder.name },
+      folder: { id: serviceTypeId, name: folder.name, ignore_av: !!folder.ignore_av },
+      ignoreAv: !!folder.ignore_av,
       plans: planRecords,
       roster,
       peopleData,

@@ -20,7 +20,8 @@ engine/                    shared rules + scheduling engine (browser and Node)
   engine/engine.js         context, solver, checker, proposal output, live re-check
   engine/ai-prompt.js      "Start with AI" prompt text (one place)
   engine/rules-view.js     Rules tab people list (team roster only) and search helpers
-  engine/schedule-view.js  Schedule tab helpers: "In Planning Center" rows, Run permission, plain status text
+  engine/schedule-view.js  Schedule tab helpers: one schedule box, shared schedule table model, Run permission, plain status text
+  engine/av.js             one AV position list (Audio, Video, Lights, Media, Stream) and AV name matching
   engine/campus.js         folder tree from stored rows (Access tab, allowlist, pickers) + legacy campus fallback
   engine/folders.js        Planning Center folders -> stored folder id, name, path and campus per service type
   engine/dates.js          date helpers (America/New_York)
@@ -37,13 +38,13 @@ tests/                     engine, validator, Greer rule and Schedule tab tests 
 
 | Table | Purpose |
 | --- | --- |
-| `service_types` | Folders (Planning Center service types): `id` = PCO service type id, `name`, `enabled`, `roster` (JSON, team roster from the people on the service type's teams in Planning Center only), `positions` (JSON), `last_synced_at`, `folder_id`, `folder_name`, `folder_path` (for example `Greer / Adult Worship`), `pco_campus` (from the Planning Center folder's campus relationship) and `campus` (admin override, fallback only). |
+| `service_types` | Folders (Planning Center service types): `id` = PCO service type id, `name`, `enabled`, `roster` (JSON, team roster from the people on the service type's teams in Planning Center only), `positions` (JSON), `last_synced_at`, `folder_id`, `folder_name`, `folder_path` (for example `Greer / Adult Worship`), `pco_campus` (from the Planning Center folder's campus relationship), `campus` (admin override, fallback only) and `ignore_av` (ignore AV positions for this folder, default false). |
 | `allowlist` | `email` (lowercase), `role` (`editor` or `viewer`), `is_admin`, `folders` (text[] of service type ids), `home_folder`, `active`. |
 | `pco_people` | Snapshot of every Planning Center person, for the rules "add person" search only. It is never used as the roster or for scheduling. |
 | `rules` | Current rules file per folder (`folder_id` -> JSON), `version`, `updated_by`, `updated_at`. |
 | `rules_history` | Previous rules versions; a trigger keeps the last 10 per folder. |
 | `schedules` | Monthly proposal per folder (`folder_id`, `month`), `data` (JSON), optional `manual_edits` saved by editors. |
-| `schedule_plans` | That month's Planning Center plans per folder (`folder_id`, `month`, `plans` JSON), written by the Action so the Schedule tab can show "In Planning Center" before a proposal exists. |
+| `schedule_plans` | That month's Planning Center plans per folder (`folder_id`, `month`, `plans` JSON), written by the Action so the Schedule tab can show Planning Center's current plan before a proposal exists and in the same box after. |
 | `schedule_history` | Previous proposals per folder and month; a trigger keeps the last 10 whenever a proposal is replaced (new build, restore or reset). |
 
 **Security.** Row level security is the gate. A signed-in user can read only their own allowlist row. Reading a folder's rules, history, schedules or roster requires an active allowlist row with that folder (or admin). Writing requires `role = 'editor'` with that folder (or admin), and the page only offers editing on the user's home folder. The GitHub Action uses the Supabase service role key (stored only as a GitHub Actions secret). The Planning Center secrets live only in GitHub Actions secrets. Nothing secret is in this repository.
@@ -118,10 +119,22 @@ npm test
 
 - **Sign-in.** Google sign-in via Supabase Auth. Not on the allowlist -> sees nothing.
 - **Folders.** Home folder opens by default. Other allowed folders can be viewed read-only. Viewers are read-only everywhere. Editors edit their home folder (admins edit all).
-- **Schedule tab.** The month picker lives in this tab (the header keeps Folder and Sign out). For the selected folder and month it shows two separate sections: **In Planning Center** (read-only: one row per plan in date order, with who is already scheduled, even when no proposal exists yet) and **Proposed Schedule** (one column per plan, midweek or Saturday plans are normal rows, per-slot dropdowns that re-check live, workload summary, violations/exceptions, final recommendation, copy table, Save changes stored as `manual_edits`, Reset to proposal). When there are no plans, it says "No plans in Planning Center for this month yet. Create them in Planning Center first, then run the schedule." Editors also get a **Run** button that builds or rebuilds the proposal from the page (through the `run-schedule` Edge Function), shows a "Building…" state, then reloads the month. Run asks for confirmation when the month has saved manual edits. **Previous versions** lists the last 10 replaced proposals and lets editors restore one.
+- **Schedule tab.** The month picker lives in this tab (the header keeps Folder and Sign out). The selected folder and month has ONE schedule box with one shared table (one column per plan, midweek or Saturday plans are normal rows, several service times on one row):
+  - When a proposal exists, the box is titled **Proposed Schedule** and has a two-part switch above the table, **Proposed** / **In Planning Center** (default Proposed). Proposed has per-slot dropdowns that re-check live, Save changes stored as `manual_edits`, Reset to proposal and copy table. In Planning Center shows the same table read-only with what Planning Center has now; declined and shadow entries are hidden and confirmed/unconfirmed is shown.
+  - When no proposal exists yet, the same box is titled **In Planning Center** with the note "Existing plan in Planning Center" and shows the current Planning Center assignments in the same table. When the month has no plans, the same box says "No plans in Planning Center for this month yet. Create them in Planning Center first, then run the schedule."
+  - The box is followed by workload summary, violations/exceptions and final recommendation (when a proposal exists). Editors also get a **Run** button that builds or rebuilds the proposal from the page (through the `run-schedule` Edge Function), shows a "Building…" state, then reloads the month. Run asks for confirmation when the month has saved manual edits. **Previous versions** lists the last 10 replaced proposals and lets editors restore one.
+  - Above the table there is a **Show AV positions** checkbox: off by default when the folder ignores AV, on otherwise. It only shows or hides AV rows in the table (AV rows in the proposed table come from Planning Center and are read-only); it never changes the folder setting or the build. When AV is hidden it says "AV positions hidden for this folder."
+
+### AV filter
+
+Some folders (Greer) have AV scheduled by another team. A folder with **Ignore AV** on leaves AV positions out of the schedule table (both Proposed and In Planning Center), conflict checks, workload counts, rule checks and builds. The generator never proposes AV positions for an ignore-AV folder. Other campuses schedule AV themselves, so the setting is per folder, default off, and seeded ON once for `Greer 9am & 11am Service` only.
+
+AV names are matched case-insensitively from one list in `engine/av.js`: Audio, Sound, Mix, Mixer, Live Stream, Streaming, Video, Media, Lights, Lighting, Camera, Broadcast, Tech, Production, Screens, Lyrics. Normal positions (Vocals, Keys, Drums, Bass, Host, Worship Leader, Strings) stay normal. Change the list in that one file to adjust it.
+
+Admins change the setting in the **Access** tab Folders table (Ignore AV checkbox on each service type row).
 - **Rules tab.** Per-person table built from the folder's team roster only (the people on that service type's team in Planning Center). Extra people do not get a row. Fixed choices for every person, pair rules, position rules, app-wide default, optional advanced replacement rules and preferences, add-person search across all Planning Center people (a person outside the team gets a flagged note to add them to the team in Planning Center; the next sync brings them into the roster and they get a row), **Start with AI** (one copy action with the current rules file plus the format and people lists), and **Import rules** (check -> diff -> confirm -> save). The scheduling engine uses the same team roster for assignments and workload/rest counts.
 - **History tab.** Last 10 versions with who changed what, and restore.
-- **Access tab (admin).** Turn folders on/off, edit a folder's campus override, manage the allowlist (email, role, admin, folders, home folder, active).
+- **Access tab (admin).** Turn folders on/off, edit a folder's campus override, set **Ignore AV** per folder, manage the allowlist (email, role, admin, folders, home folder, active).
 
 ### Folder tree
 

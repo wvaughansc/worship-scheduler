@@ -40,8 +40,11 @@ import {
   NO_PLANS_MESSAGE,
   RUN_FAILED_MESSAGE,
   RUN_FORBIDDEN_MESSAGE,
-  plansForDisplay,
+  AV_HIDDEN_NOTE,
+  plansForMonth,
   plansFromProposal,
+  scheduleBoxState,
+  scheduleTableModel,
   canRunBuild,
   runGuard,
   runStateView,
@@ -79,6 +82,9 @@ const state = {
   scheduleHistory: [],
   run: null,
   runToken: 0,
+  schedMode: 'proposed',
+  schedViewKey: '',
+  showAv: true,
 };
 
 let toastTimer = null;
@@ -249,6 +255,12 @@ async function loadSchedule() {
     state.api.select('schedule_history', `folder_id=eq.${enc(folder.id)}&month=eq.${enc(month)}&select=*&order=saved_at.desc,id.desc&limit=10`).catch(() => []),
   ]);
   if (folderRows && folderRows[0]) Object.assign(folder, folderRows[0]);
+  const viewKey = `${folder.id}|${month}`;
+  if (state.schedViewKey !== viewKey) {
+    state.schedViewKey = viewKey;
+    state.schedMode = 'proposed';
+    state.showAv = !folder.ignore_av;
+  }
   const row = schedRows && schedRows[0] ? schedRows[0] : null;
   const rulesRow = ruleRows && ruleRows[0] ? ruleRows[0] : null;
   const planMonth = planRows && planRows[0] ? planRows[0] : null;
@@ -263,7 +275,7 @@ async function loadSchedule() {
   }
   const data = row.data || {};
   const rules = rulesRow ? rulesRow.rules : data.rules || emptyRules(folder, { positions: folder.positions || [] });
-  const ctx = hydrateContext(data, rules);
+  const ctx = hydrateContext(data, rules, { ignoreAv: !!folder.ignore_av });
   const schedule = clone(row.manual_edits || data.schedule || {});
   const checked = checkSchedule(schedule, ctx);
   state.sched = { row, rulesRow, folder, data, rules, ctx, schedule, checked, dirty: false, planMonth, scheduleHistory: state.scheduleHistory };
@@ -277,38 +289,84 @@ function candidateNamesFor(ctx, pos, current) {
   return names;
 }
 
-function scheduleTableHtml(s) {
-  const { data, ctx, schedule } = s;
-  const rows = data.rows || [];
-  const positions = ctx.positions || [];
-  const editable = canEdit();
+function hasProposalFor(s) {
+  return !!(s && s.row && s.data && (s.data.rows || []).length);
+}
+
+function schedulePlanSource(s) {
+  if (s && s.planMonth && Array.isArray(s.planMonth.plans)) return s.planMonth.plans;
+  return s && s.data && s.data.rows ? plansFromProposal(s.data) : [];
+}
+
+function scheduleBoxView(s) {
+  const hasProposal = hasProposalFor(s);
+  const plans = schedulePlanSource(s);
+  const planCount = plansForMonth(plans, state.month).length;
+  const box = scheduleBoxState({ hasProposal, planCount });
+  const mode = hasProposal ? (state.schedMode === 'pco' ? 'pco' : 'proposed') : 'pco';
+  return { hasProposal, plans, planCount, box, mode };
+}
+
+function scheduleModelFor(s, mode) {
+  const rulePositions = (s && s.rules && s.rules.positions) || (s && s.rulesRow && s.rulesRow.rules && s.rulesRow.rules.positions) || [];
+  const folderPositions = (state.folder && state.folder.positions) || [];
+  const positionOrder = s && s.ctx && s.ctx.positions ? s.ctx.positions : uniq([...rulePositions, ...folderPositions]);
+  return scheduleTableModel({
+    mode,
+    month: state.month,
+    plans: schedulePlanSource(s),
+    positionOrder,
+    allPositions: uniq([...folderPositions, ...rulePositions]),
+    rows: (s && s.data && s.data.rows) || [],
+    schedule: (s && s.schedule) || {},
+    ignoreAv: !!(state.folder && state.folder.ignore_av),
+    showAv: !!state.showAv,
+  });
+}
+
+// One table component for both modes: proposed (editable when allowed) and
+// Planning Center (always read-only).
+function scheduleTableHtml(model, s) {
+  const ctx = s && s.ctx;
+  const proposed = model.mode === 'proposed' && !!ctx;
+  const editablePage = canEdit() && !model.readOnly;
+  const readOnlyPositions = model.readOnlyPositions || [];
   let html = '<div class="table-wrap"><table class="sched"><thead><tr><th class="pos-col">Position</th>';
-  for (const row of rows) {
-    const times = (row.times || []).map((t) => localTime(t.startsAt)).filter(Boolean).join(' & ');
-    html += `<th><div class="row-date">${esc(row.label)}</div>${row.title ? `<div class="row-title">${esc(row.title)}</div>` : ''}${times ? `<div class="row-times">${esc(times)}</div>` : ''}</th>`;
+  for (const col of model.columns) {
+    const times = (col.times || []).map((t) => localTime(t.startsAt || t.starts_at)).filter(Boolean).join(' & ');
+    html += `<th><div class="row-date">${esc(col.label)}</div>${col.title ? `<div class="row-title">${esc(col.title)}</div>` : ''}${times ? `<div class="row-times">${esc(times)}</div>` : ''}</th>`;
   }
   html += '</tr></thead><tbody>';
-  for (const pos of positions) {
-    const required = (ctx.requiredPositions || []).includes(pos);
-    const slots = ctx.slotsPerPosition?.[pos] || 1;
-    html += `<tr class="${required ? '' : 'optional'}"><td class="pos">${esc(pos)}${required ? '' : '<div class="muted small">optional</div>'}</td>`;
-    for (const row of rows) {
-      const rowSlots = (schedule[row.key] && schedule[row.key][pos]) || [];
+  if (!model.positions.length) {
+    html += `<tr><td colspan="${model.columns.length + 1}" class="muted">No positions to show.</td></tr>`;
+  }
+  for (const pos of model.positions) {
+    const required = proposed ? (ctx.requiredPositions || []).includes(pos) : false;
+    const optional = proposed && !required;
+    const slots = (ctx && ctx.slotsPerPosition && ctx.slotsPerPosition[pos]) || 1;
+    const cellEditable = editablePage && proposed && !readOnlyPositions.includes(pos);
+    html += `<tr class="${optional ? 'optional' : ''}"><td class="pos">${esc(pos)}${optional ? '<div class="muted small">optional</div>' : ''}</td>`;
+    for (const col of model.columns) {
+      const entries = (model.cells[col.key] && model.cells[col.key][pos]) || [];
       html += '<td>';
-      for (let i = 0; i < slots; i++) {
-        const val = rowSlots[i] || '';
-        if (!editable) {
-          html += `<div class="cell-name">${esc(val || '—')}</div>`;
-          continue;
+      if (cellEditable) {
+        for (let i = 0; i < slots; i++) {
+          const val = (entries[i] && entries[i].name) || '';
+          const candidates = candidateNamesFor(ctx, pos, val);
+          const roster = new Set(ctx.rosterNames || []);
+          html += `<select data-change="slot" data-row="${esc(col.key)}" data-pos="${esc(pos)}" data-slot="${i}" aria-label="${esc(pos)} ${esc(col.date)}">`;
+          html += '<option value="">—</option>';
+          for (const n of candidates) {
+            html += `<option value="${esc(n)}" ${n === val ? 'selected' : ''}>${esc(n)}${roster.has(n) ? '' : ' (not on team)'}</option>`;
+          }
+          html += '</select>';
         }
-        const candidates = candidateNamesFor(ctx, pos, val);
-        const roster = new Set(ctx.rosterNames || []);
-        html += `<select data-change="slot" data-row="${esc(row.key)}" data-pos="${esc(pos)}" data-slot="${i}" aria-label="${esc(pos)} ${esc(row.date)}">`;
-        html += '<option value="">—</option>';
-        for (const n of candidates) {
-          html += `<option value="${esc(n)}" ${n === val ? 'selected' : ''}>${esc(n)}${roster.has(n) ? '' : ' (not on team)'}</option>`;
+      } else if (entries.length) {
+        for (const e of entries) {
+          html += `<div class="cell-name">${esc(e.name)}${e.status === 'unconfirmed' ? ' <span class="muted small">(not confirmed)</span>' : ''}</div>`;
         }
-        html += '</select>';
+      } else {
+        html += '<div class="cell-name muted">—</div>';
       }
       html += '</td>';
     }
@@ -375,29 +433,98 @@ function scheduleControlsHtml() {
     </section>`;
 }
 
-function inPlanningCenterHtml(plans) {
-  const list = plansForDisplay(plans, { positionOrder: state.folder.positions || [] });
-  let html = `<section class="card">
-    <h2>In Planning Center</h2>
-    <p class="hint">This is what Planning Center already has for this month. It is read-only. Compare it with the proposal below.</p>`;
-  if (!list.length) {
-    html += `<div class="banner info">${esc(NO_PLANS_MESSAGE)}</div></section>`;
+function scheduleSwitchHtml(mode) {
+  return `<div class="seg-switch" role="group" aria-label="Schedule view">
+      <button type="button" class="seg-btn${mode === 'proposed' ? ' active' : ''}" data-action="sched-mode" data-mode="proposed" aria-pressed="${mode === 'proposed' ? 'true' : 'false'}">Proposed</button>
+      <button type="button" class="seg-btn${mode === 'pco' ? ' active' : ''}" data-action="sched-mode" data-mode="pco" aria-pressed="${mode === 'pco' ? 'true' : 'false'}">In Planning Center</button>
+    </div>`;
+}
+
+function avToggleHtml() {
+  const ignoreAv = !!(state.folder && state.folder.ignore_av);
+  let note = '';
+  if (!state.showAv) note = ignoreAv ? AV_HIDDEN_NOTE : 'AV positions hidden.';
+  else if (ignoreAv) note = 'AV positions shown for review only. The build ignores AV positions for this folder.';
+  return `<div class="av-bar">
+      <label class="checkbox-line"><input type="checkbox" data-change="show-av" ${state.showAv ? 'checked' : ''}> Show AV positions</label>
+      <span class="hint av-note" id="avNote">${esc(note)}</span>
+    </div>`;
+}
+
+// The table area inside the one schedule box: mode switch, AV toggle, table and
+// (in Proposed mode) the save/copy controls.
+function scheduleTableViewHtml(s, view) {
+  const { box, mode } = view;
+  const model = scheduleModelFor(s, mode);
+  const editable = canEdit();
+  let html = '';
+  if (box.showSwitch) html += scheduleSwitchHtml(mode);
+  html += avToggleHtml();
+  if (model.noPlans) {
+    html += `<div class="banner info">${esc(NO_PLANS_MESSAGE)}</div>`;
     return html;
   }
-  html += '<div class="table-wrap"><table class="plain pc-table"><thead><tr><th>Plan</th><th>Who is scheduled</th></tr></thead><tbody>';
-  for (const plan of list) {
-    const times = (plan.times || []).map((t) => localTime(t.startsAt || t.starts_at)).filter(Boolean).join(' & ');
-    html += `<tr><td class="pc-plan"><div class="row-date">${esc(plan.label)}</div>${plan.title ? `<div class="row-title">${esc(plan.title)}</div>` : ''}${times ? `<div class="row-times">${esc(times)}</div>` : ''}</td><td>`;
-    if (plan.empty) {
-      html += '<span class="muted">No one is scheduled yet.</span>';
-    } else {
-      for (const sec of plan.sections) {
-        html += `<div class="pc-sec"><span class="pc-pos">${esc(sec.position)}:</span> ${sec.people.map((p) => `${esc(p.name)}${p.status === 'unconfirmed' ? ' <span class="muted small">(not confirmed)</span>' : ''}`).join(', ')}</div>`;
-      }
-    }
-    html += '</td></tr>';
+  if (mode === 'pco') {
+    html += '<p class="hint">This is what Planning Center already has for this month. It is read-only.</p>';
+    html += `<div id="scheduleTableBox">${scheduleTableHtml(model, s)}</div>`;
+    return html;
   }
-  html += '</tbody></table></div></section>';
+  html += `<p class="hint">Each column is one plan in Planning Center, in date order. Dropdown changes re-check the rules and workload live. Blank = unfilled. Changes are saved only when you press Save changes.</p>
+      <div class="toolbar">
+        ${editable ? '<button class="btn" type="button" data-action="save-schedule">Save changes</button>' : ''}
+        <button class="btn secondary" type="button" data-action="copy-table">Copy table</button>
+        ${editable && s.row && s.row.manual_edits ? '<button class="btn secondary" type="button" data-action="reset-schedule">Reset to proposal</button>' : ''}
+        <span class="hint" id="editNote" style="margin:0">${s.row && s.row.manual_edits ? 'Showing saved edits.' : 'Showing the generated proposal.'}</span>
+      </div>
+      <div id="scheduleTableBox">${scheduleTableHtml(model, s)}</div>
+      <details style="margin-top:10px">
+        <summary style="cursor:pointer;color:var(--navy);font-weight:600">Copy-ready table</summary>
+        <textarea class="copy-area mono" id="copyArea" readonly>${esc(scheduleToText(s.data, s.schedule))}</textarea>
+      </details>`;
+  return html;
+}
+
+function scheduleCardHtml(s) {
+  const view = scheduleBoxView(s);
+  const { box, hasProposal } = view;
+  const folder = state.folder;
+  const month = state.month;
+  const data = s.data || null;
+  const summary = s.checked ? s.checked.summary : (data && data.summary) || { critical: 0, attention: 0, notes: 0 };
+  const generated = s.row && s.row.generated_at ? new Date(s.row.generated_at).toLocaleString('en-US', { timeZone: 'America/New_York' }) : '';
+  const editable = canEdit();
+  let html = `<section class="card">
+      <h2>${esc(box.title)}</h2>`;
+  if (hasProposal) {
+    html += `<p class="hint" style="margin:0 0 8px">Proposal built ${esc(generated)}${s.rulesRow ? ` · rules version ${s.rulesRow.version}` : ''}. Planning Center entries for this month are kept and open slots are filled around them. Nothing is ever written to Planning Center.</p>
+      <div id="bannerBox">${bannerForSummary(summary)}</div>`;
+  } else {
+    html += `<p class="hint" style="margin:0 0 8px">${esc(box.note)}. No proposal yet for ${esc(folder.name)} — ${esc(monthLabel(month))}. ${editable ? 'Press Run to build one from current Planning Center data and rules.' : 'A leader with edit access can build one.'}</p>`;
+  }
+  html += scheduleTableViewHtml(s, view);
+  if (!hasProposal) {
+    html += '<div class="toolbar"><button class="btn secondary" type="button" data-action="go-rules">Open rules for this folder</button></div>';
+  }
+  html += '</section>';
+  if (hasProposal) {
+    html += `<section class="card">
+      <h2>Rule Violations &amp; Exceptions</h2>
+      <div id="violationsBox">${violationsHtml(s.checked)}</div>
+    </section>
+
+    <section class="card">
+      <h2>Workload Summary</h2>
+      <p class="hint">Proposed = assignment slots this month. Services = services served (a person in two slots one service counts once). Previous month comes from this folder's plans in Planning Center.</p>
+      <div id="workloadBox">${workloadHtml(s.checked)}</div>
+    </section>
+
+    <section class="card">
+      <h2>Final Recommendation</h2>
+      <div id="recommendationBox">${recommendationHtml(s)}</div>
+    </section>`;
+  }
+  html += previousVersionsHtml();
+  html += '<footer class="page-foot">Read-only toward Planning Center. Enter the final schedule in Planning Center by hand.</footer>';
   return html;
 }
 
@@ -419,75 +546,8 @@ function previousVersionsHtml() {
 }
 
 function renderSchedule() {
-  const s = state.sched || {};
-  const folder = state.folder;
-  const month = state.month;
-  const data = s.data || null;
-  const planSource = s.planMonth && Array.isArray(s.planMonth.plans)
-    ? s.planMonth.plans
-    : (data && data.rows ? plansFromProposal(data) : []);
-  let html = readOnlyBanner();
-  html += scheduleControlsHtml();
-  html += inPlanningCenterHtml(planSource);
-  if (!s.row) {
-    html += `<section class="card">
-        <h2>Proposed Schedule</h2>
-        <div class="banner info">No proposal yet for ${esc(folder.name)} — ${esc(monthLabel(month))}. ${canEdit() ? 'Press Run to build one from current Planning Center data and rules.' : 'A leader with edit access can build one.'}</div>
-        <div class="toolbar"><button class="btn secondary" type="button" data-action="go-rules">Open rules for this folder</button></div>
-      </section>
-      ${previousVersionsHtml()}`;
-    $('#main').innerHTML = html;
-    updateRunUi();
-    return;
-  }
-  const summary = s.checked ? s.checked.summary : data.summary || { critical: 0, attention: 0, notes: 0 };
-  const generated = s.row.generated_at ? new Date(s.row.generated_at).toLocaleString('en-US', { timeZone: 'America/New_York' }) : '';
-  const emptyNoPlans = data.emptyReason === 'no_plans' || !(data.rows || []).length;
-  const editable = canEdit();
-
-  html += `<section class="card">
-      <h2>Proposed Schedule</h2>
-      <p class="hint" style="margin:0 0 8px">Proposal built ${esc(generated)}${s.rulesRow ? ` · rules version ${s.rulesRow.version}` : ''}. Planning Center entries for this month are kept and open slots are filled around them. Nothing is ever written to Planning Center.</p>`;
-  if (emptyNoPlans) {
-    html += `<div class="banner warn"><strong>No proposal rows yet.</strong> ${esc(NO_PLANS_MESSAGE)}</div></section>${previousVersionsHtml()}`;
-    $('#main').innerHTML = html;
-    updateRunUi();
-    return;
-  }
-
-  html += `<div id="bannerBox">${bannerForSummary(summary)}</div>
-      <p class="hint">Each column is one plan in Planning Center, in date order. Dropdown changes re-check the rules and workload live. Blank = unfilled. Changes are saved only when you press Save changes.</p>
-      <div class="toolbar">
-        ${editable ? '<button class="btn" type="button" data-action="save-schedule">Save changes</button>' : ''}
-        <button class="btn secondary" type="button" data-action="copy-table">Copy table</button>
-        ${editable && s.row.manual_edits ? '<button class="btn secondary" type="button" data-action="reset-schedule">Reset to proposal</button>' : ''}
-        <span class="hint" id="editNote" style="margin:0">${s.row.manual_edits ? 'Showing saved edits.' : 'Showing the generated proposal.'}</span>
-      </div>
-      <div id="scheduleTableBox">${scheduleTableHtml(s)}</div>
-      <details style="margin-top:10px">
-        <summary style="cursor:pointer;color:var(--navy);font-weight:600">Copy-ready table</summary>
-        <textarea class="copy-area mono" id="copyArea" readonly>${esc(scheduleToText(data, s.schedule))}</textarea>
-      </details>
-    </section>
-
-    <section class="card">
-      <h2>Rule Violations &amp; Exceptions</h2>
-      <div id="violationsBox">${violationsHtml(s.checked)}</div>
-    </section>
-
-    <section class="card">
-      <h2>Workload Summary</h2>
-      <p class="hint">Proposed = assignment slots this month. Services = services served (a person in two slots one service counts once). Previous month comes from this folder's plans in Planning Center.</p>
-      <div id="workloadBox">${workloadHtml(s.checked)}</div>
-    </section>
-
-    <section class="card">
-      <h2>Final Recommendation</h2>
-      <div id="recommendationBox">${recommendationHtml(s)}</div>
-    </section>
-    ${previousVersionsHtml()}
-    <footer class="page-foot">Read-only toward Planning Center. Enter the final schedule in Planning Center by hand.</footer>`;
-  $('#main').innerHTML = html;
+  const s = state.sched || { row: null, folder: state.folder };
+  $('#main').innerHTML = readOnlyBanner() + scheduleControlsHtml() + scheduleCardHtml(s);
   updateRunUi();
 }
 
@@ -609,7 +669,7 @@ function updateScheduleResults() {
   const ca = $('#copyArea');
   if (ca) ca.value = scheduleToText(s.data, s.schedule);
   const tb = $('#scheduleTableBox');
-  if (tb) tb.innerHTML = scheduleTableHtml(s);
+  if (tb) tb.innerHTML = scheduleTableHtml(scheduleModelFor(s, 'proposed'), s);
   const note = $('#editNote');
   if (note) note.textContent = s.dirty ? 'Edited — not saved yet.' : s.row.manual_edits ? 'Showing saved edits.' : 'Showing the generated proposal.';
 }
@@ -1136,7 +1196,7 @@ function applyFolderTreeVisibility() {
 
 function folderTreeTableHtml(tree, folders) {
   if (!folders.length) {
-    return '<tbody><tr><td colspan="7" class="muted">No folders yet. Folders are loaded from Planning Center when a schedule is built.</td></tr></tbody>';
+    return '<tbody><tr><td colspan="8" class="muted">No folders yet. Folders are loaded from Planning Center when a schedule is built.</td></tr></tbody>';
   }
   const parts = [];
   const walk = (nodes, parentKey, depth) => {
@@ -1144,7 +1204,7 @@ function folderTreeTableHtml(tree, folders) {
       const count = node.ids.length;
       const open = state.access.foldersExpanded.has(node.key);
       let body = `<tbody class="folder-tree-body" data-tree-node="${esc(node.key)}" data-tree-parent="${esc(parentKey)}">
-        <tr class="campus-head tree-head"><td colspan="7"><div class="tree-head-row" style="padding-left:${depth * 18}px">
+        <tr class="campus-head tree-head"><td colspan="8"><div class="tree-head-row" style="padding-left:${depth * 18}px">
           <button type="button" class="campus-toggle" data-action="toggle-folder-node" data-key="${esc(node.key)}" aria-expanded="${open ? 'true' : 'false'}" aria-label="Show folders under ${esc(node.path)}">${open ? '▾' : '▸'}</button>
           <strong>${esc(node.name)}</strong>
           <span class="muted small">${count} folder${count === 1 ? '' : 's'}${node.campus && node.campus !== node.name ? ` · ${esc(node.campus)}` : ''}</span>
@@ -1156,6 +1216,7 @@ function folderTreeTableHtml(tree, folders) {
           <td><input type="checkbox" data-change="folder-enabled" data-id="${esc(f.id)}" ${f.enabled ? 'checked' : ''} aria-label="Enable ${esc(f.name)}"></td>
           <td>${esc(f.name)}${f.folder_path ? `<div class="muted small">${esc(f.folder_path)}</div>` : ''}</td>
           <td><input type="text" class="campus-input" data-change="folder-campus" data-id="${esc(f.id)}" value="${esc(f.campus || '')}" placeholder="${esc(fallbackCampus)}" aria-label="Campus for ${esc(f.name)}"></td>
+          <td><label class="checkbox-line" title="Ignore AV positions (Audio, Video, Lights, Media, Stream)"><input type="checkbox" data-change="folder-ignore-av" data-id="${esc(f.id)}" ${f.ignore_av ? 'checked' : ''} aria-label="Ignore AV positions for ${esc(f.name)}"> Ignore AV</label></td>
           <td><code>${esc(f.id)}</code></td>
           <td>${esc((f.positions || []).join(', ') || '—')}</td>
           <td class="num">${(f.roster || []).length}</td>
@@ -1187,8 +1248,8 @@ function renderAccess() {
   const folders = state.allFolders || [];
   const tree = buildFolderTree(folders);
   let html = `<section class="card"><h2>Folders (Planning Center service types)</h2>
-    <p class="hint">Folders follow the Planning Center folder tree: campus folders at the top, subfolders inside, then service types. Turned-on service types appear in the folder dropdown. The roster and positions refresh when a schedule is built. The campus field is a fallback for ordering and for folders Planning Center has no campus on; leave it blank to use Planning Center.</p>
-    <div class="table-wrap"><table class="plain" id="foldersTable"><thead><tr><th>On</th><th>Folder</th><th>Campus</th><th>Service type id</th><th>Positions found</th><th>Roster</th><th>Last synced</th></tr></thead>${folderTreeTableHtml(tree, folders)}</table></div></section>`;
+    <p class="hint">Folders follow the Planning Center folder tree: campus folders at the top, subfolders inside, then service types. Turned-on service types appear in the folder dropdown. The roster and positions refresh when a schedule is built. The campus field is a fallback for ordering and for folders Planning Center has no campus on; leave it blank to use Planning Center. Ignore AV hides AV positions (Audio, Video, Lights, Media, Stream) for that folder: they are left out of the schedule table, conflicts, workload, rules and builds. Leave it off for folders that schedule AV themselves.</p>
+    <div class="table-wrap"><table class="plain" id="foldersTable"><thead><tr><th>On</th><th>Folder</th><th>Campus</th><th>Ignore AV</th><th>Service type id</th><th>Positions found</th><th>Roster</th><th>Last synced</th></tr></thead>${folderTreeTableHtml(tree, folders)}</table></div></section>`;
 
   html += `<section class="card"><h2>Allowlist</h2>
     <p class="hint">Only these emails can see anything after Google sign-in. Give each leader a home folder (editable if editor) and the folders they may view. A folder checkbox ticks or clears every service type under it, including subfolders; a partial mark shows when only some are ticked. Other folders stay read-only: editors edit their home folder only, and viewers are read-only everywhere.</p>
@@ -1238,6 +1299,11 @@ async function onClick(e) {
   const action = el.dataset.action;
   try {
     // Schedule
+    if (action === 'sched-mode') {
+      state.schedMode = el.dataset.mode === 'pco' ? 'pco' : 'proposed';
+      renderSchedule();
+      return;
+    }
     if (action === 'run-schedule') {
       if (!canEdit()) {
         toast(RUN_FORBIDDEN_MESSAGE, 'bad');
@@ -1508,6 +1574,12 @@ async function onChange(e) {
       return;
     }
 
+    if (change === 'show-av') {
+      state.showAv = !!el.checked;
+      if (state.tab === 'schedule' && state.sched) renderSchedule();
+      return;
+    }
+
     if (change === 'slot') {
       const s = state.sched;
       if (!canEdit() || !s || !s.row) return;
@@ -1657,6 +1729,20 @@ async function onChange(e) {
       if (state.folder && state.folder.id === id) state.folder.campus = value;
       renderAccess();
       toast(value ? `Campus for ${f ? f.name : 'folder'} set to ${value}.` : `Campus for ${f ? f.name : 'folder'} now comes from its name.`);
+      return;
+    }
+
+    if (change === 'folder-ignore-av') {
+      const id = el.dataset.id;
+      const value = !!el.checked;
+      await state.api.update('service_types', `id=eq.${enc(id)}`, { ignore_av: value });
+      const f = state.allFolders.find((x) => x.id === id);
+      if (f) f.ignore_av = value;
+      if (state.folder && state.folder.id === id) {
+        state.folder.ignore_av = value;
+        state.showAv = !value;
+      }
+      toast(`${f ? f.name : 'Folder'}: AV positions ${value ? 'ignored' : 'included'}.`);
       return;
     }
 

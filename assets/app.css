@@ -163,16 +163,18 @@ ul.viol li { margin-bottom: 6px; font-size: 13px; }
 .copy-area { width: 100%; min-height: 130px; white-space: pre; overflow-x: auto; }
 .checkbox-line { display: flex; gap: 7px; align-items: center; font-size: 13px; }
 
-/* Schedule tab controls and the read-only Planning Center table */
+/* Schedule tab controls, mode switch, AV toggle and table */
 .sched-controls { align-items: flex-end; }
 .sched-controls .picker { margin: 0; }
 .run-status { margin-left: 4px; font-size: 13px; }
 .run-status .ok-text { color: #1d6b3a; }
 .run-status .err-text { color: #a12622; }
-.pc-table td { vertical-align: top; }
-.pc-plan { white-space: nowrap; }
-.pc-sec { margin-bottom: 2px; font-size: 13px; }
-.pc-pos { color: var(--navy); font-weight: 600; }
+.seg-switch { display: inline-flex; border: 1px solid var(--navy); border-radius: 8px; overflow: hidden; margin: 2px 0 10px; }
+.seg-btn { font: inherit; font-size: 13px; font-weight: 600; background: #fff; color: var(--navy); border: 0; padding: 6px 12px; cursor: pointer; }
+.seg-btn + .seg-btn { border-left: 1px solid var(--navy); }
+.seg-btn.active { background: var(--navy); color: #fff; }
+.av-bar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 0 0 8px; }
+.av-note { margin: 0; }
 
 /* Campus tree and campus fields */
 .campus-tree { display: flex; flex-direction: column; gap: 4px; min-width: 220px; }

@@ -1,8 +1,10 @@
-// Pure helpers for the Schedule tab: "In Planning Center" rows, the Run button
+// Pure helpers for the Schedule tab: the single schedule box (Proposed /
+// In Planning Center), the shared schedule table model, the Run button
 // permission check, the replace-with-manual-edits guard, and plain status text.
 // No DOM and no network, so they can be tested and reused on the page.
 
 import { dateParts } from './dates.js';
+import { isAvPosition } from './av.js';
 
 export const NO_PLANS_MESSAGE =
   'No plans in Planning Center for this month yet. Create them in Planning Center first, then run the schedule.';
@@ -10,6 +12,8 @@ export const RUN_NOT_SETUP_MESSAGE =
   'Building from the page is not set up yet. Ask your admin to check setup.';
 export const RUN_FAILED_MESSAGE = 'Could not build the schedule. Try again in a minute.';
 export const RUN_FORBIDDEN_MESSAGE = 'Only an editor for this folder can build the schedule.';
+export const PCO_NOTE = 'Existing plan in Planning Center';
+export const AV_HIDDEN_NOTE = 'AV positions hidden for this folder.';
 
 function cleanStatus(raw) {
   const s = String(raw || '').trim().toLowerCase();
@@ -21,6 +25,10 @@ function cleanStatus(raw) {
 
 function isShadowPosition(pos) {
   return /shadow/i.test(String(pos || ''));
+}
+
+function collapse(text) {
+  return String(text == null ? '' : text).replace(/\s+/g, ' ').trim();
 }
 
 // All plans in a YYYY-MM month, in date order (one entry per plan, even when the
@@ -52,38 +60,52 @@ export function plansFromProposal(data) {
   }));
 }
 
+// Planning Center plan members grouped by position: one plan -> Map(position ->
+// [{ name, status }]). Declined people, shadow entries and (when hideAv is set)
+// AV positions are left out. Confirmed wins over unconfirmed for the same person.
+function pcoSections(plan, hideAv) {
+  const sections = new Map();
+  for (const m of Array.isArray(plan && plan.members) ? plan.members : []) {
+    const name = collapse(m && m.name);
+    if (!name) continue;
+    const status = cleanStatus(m.status);
+    if (status === 'declined') continue;
+    if (m.shadow || isShadowPosition(m.position)) continue;
+    const position = collapse(m.position) || 'Team';
+    if (hideAv && isAvPosition(position)) continue;
+    if (!sections.has(position)) sections.set(position, new Map());
+    const people = sections.get(position);
+    const prev = people.get(name);
+    people.set(name, prev === 'confirmed' ? 'confirmed' : status || prev || '');
+  }
+  const out = new Map();
+  for (const [position, people] of sections) {
+    out.set(
+      position,
+      [...people.entries()]
+        .map(([name, status]) => ({ name, status }))
+        .sort((a, b) => a.name.localeCompare(b.name))
+    );
+  }
+  return out;
+}
+
+function orderPosition(position, positionOrder) {
+  const i = positionOrder.indexOf(position);
+  return i === -1 ? 999 : i;
+}
+
 // Turn stored Planning Center plans into rows for the read-only
 // "In Planning Center" table: one row per plan in date order, grouped by position.
 export function plansForDisplay(plans, options = {}) {
   const positionOrder = Array.isArray(options.positionOrder) ? options.positionOrder : [];
   const list = options.month ? plansForMonth(plans, options.month) : plansForMonth(plans, '');
-  const orderIndex = (pos) => {
-    const i = positionOrder.indexOf(pos);
-    return i === -1 ? 999 : i;
-  };
+  const hideAv = !!options.hideAv;
   return list.map((plan) => {
-    const sections = new Map();
-    for (const m of Array.isArray(plan.members) ? plan.members : []) {
-      const name = String((m && m.name) || '').replace(/\s+/g, ' ').trim();
-      if (!name) continue;
-      const status = cleanStatus(m.status);
-      if (status === 'declined') continue;
-      if (m.shadow || isShadowPosition(m.position)) continue;
-      const position = String(m.position || '').replace(/\s+/g, ' ').trim() || 'Team';
-      if (!sections.has(position)) sections.set(position, new Map());
-      const people = sections.get(position);
-      const prev = people.get(name);
-      // confirmed wins over unconfirmed for the same person and position
-      people.set(name, prev === 'confirmed' ? 'confirmed' : status || prev || '');
-    }
-    const grouped = [...sections.entries()]
-      .map(([position, people]) => ({
-        position,
-        people: [...people.entries()]
-          .map(([name, status]) => ({ name, status }))
-          .sort((a, b) => a.name.localeCompare(b.name)),
-      }))
-      .sort((a, b) => orderIndex(a.position) - orderIndex(b.position) || a.position.localeCompare(b.position));
+    const byPosition = pcoSections(plan, hideAv);
+    const grouped = [...byPosition.entries()]
+      .map(([position, people]) => ({ position, people }))
+      .sort((a, b) => orderPosition(a.position, positionOrder) - orderPosition(b.position, positionOrder) || a.position.localeCompare(b.position));
     return {
       id: String(plan.id || ''),
       date: String(plan.date || ''),
@@ -94,6 +116,140 @@ export function plansForDisplay(plans, options = {}) {
       empty: !grouped.length,
     };
   });
+}
+
+// ---------- One schedule box ----------
+
+// What the single schedule box shows for the month.
+// - A proposal exists: title "Proposed Schedule", with a two-part switch
+//   ("Proposed" / "In Planning Center") that defaults to Proposed.
+// - No proposal yet: the same box is titled "In Planning Center", with a short
+//   note. When the month has no Planning Center plans, noPlans is true and the
+//   "Create plans in Planning Center first" message stays inside the box.
+export function scheduleBoxState({ hasProposal, planCount } = {}) {
+  if (hasProposal) {
+    return {
+      title: 'Proposed Schedule',
+      note: '',
+      showSwitch: true,
+      defaultMode: 'proposed',
+      noPlans: false,
+    };
+  }
+  const count = Number(planCount) || 0;
+  return {
+    title: 'In Planning Center',
+    note: PCO_NOTE,
+    showSwitch: false,
+    defaultMode: 'pco',
+    noPlans: count === 0,
+  };
+}
+
+// Build the one shared table model for both modes ("proposed" and "pco").
+// Columns are the month's plans in date order (several service times stay on one
+// column). Rows are positions. Cells hold [{ name, status }].
+// - ignoreAv: the folder setting. showAv: the quick "Show AV positions" toggle.
+//   When showAv is off, AV rows and AV people are hidden in both modes.
+// - When ignoreAv is on and showAv is on (peek), AV rows in the proposed table
+//   are filled from Planning Center and marked read-only: the build never
+//   proposes AV positions for an ignore-AV folder.
+export function scheduleTableModel(options = {}) {
+  const mode = options.mode === 'pco' ? 'pco' : 'proposed';
+  const ignoreAv = !!options.ignoreAv;
+  const showAv = options.showAv !== false;
+  const hideAv = !showAv;
+  const positionOrder = (Array.isArray(options.positionOrder) ? options.positionOrder : [])
+    .map(collapse)
+    .filter(Boolean);
+  const plans = plansForMonth(options.plans || [], options.month || '');
+  const pco = new Map();
+  for (const plan of plans) pco.set(String(plan.id || ''), pcoSections(plan, hideAv));
+  const columns = plans.map((plan) => ({
+    key: String(plan.id || ''),
+    date: String(plan.date || ''),
+    label: dateParts(plan.date).label,
+    title: plan.title || '',
+    times: plan.times || [],
+  }));
+
+  if (mode === 'pco') {
+    const present = new Set();
+    for (const byPosition of pco.values()) for (const pos of byPosition.keys()) present.add(pos);
+    const ordered = positionOrder.filter((p) => present.has(p) && !(hideAv && isAvPosition(p)));
+    const extras = [...present]
+      .filter((p) => !ordered.includes(p) && !(hideAv && isAvPosition(p)))
+      .sort((a, b) => a.localeCompare(b));
+    const positions = [...ordered, ...extras];
+    const cells = {};
+    for (const col of columns) {
+      cells[col.key] = {};
+      for (const pos of positions) cells[col.key][pos] = (pco.get(col.key) || new Map()).get(pos) || [];
+    }
+    return {
+      mode,
+      columns,
+      positions,
+      cells,
+      readOnly: true,
+      readOnlyPositions: [],
+      hideAv,
+      ignoreAv,
+      noPlans: !plans.length,
+      empty: !plans.length,
+    };
+  }
+
+  const rows = Array.isArray(options.rows) ? options.rows : [];
+  const proposedColumns = rows.map((r) => ({
+    key: String(r.key),
+    date: r.date,
+    label: r.label || dateParts(r.date).label,
+    title: r.title || '',
+    times: r.times || [],
+  }));
+  const schedule = options.schedule || {};
+  const base = positionOrder.filter((p) => !(hideAv && isAvPosition(p)));
+  // AV rows for glance-only review: only when the folder ignores AV and the
+  // quick toggle is on. Their cells come from Planning Center, read-only.
+  let avRows = [];
+  if (ignoreAv && showAv) {
+    const candidates = [];
+    const add = (p) => {
+      const name = collapse(p);
+      if (name && isAvPosition(name) && !candidates.includes(name)) candidates.push(name);
+    };
+    for (const p of Array.isArray(options.allPositions) ? options.allPositions : []) add(p);
+    for (const byPosition of pco.values()) for (const pos of byPosition.keys()) add(pos);
+    avRows = candidates;
+  }
+  const positions = [];
+  for (const p of [...base, ...avRows]) if (!positions.includes(p)) positions.push(p);
+  const readOnlyPositions = avRows.slice();
+  const cells = {};
+  for (const col of proposedColumns) {
+    cells[col.key] = {};
+    for (const pos of positions) {
+      if (readOnlyPositions.includes(pos)) {
+        cells[col.key][pos] = (pco.get(col.key) || new Map()).get(pos) || [];
+      } else {
+        const names = (schedule[col.key] && schedule[col.key][pos]) || [];
+        cells[col.key][pos] = names.filter(Boolean).map((name) => ({ name, status: '' }));
+      }
+    }
+  }
+  return {
+    mode,
+    columns: proposedColumns,
+    positions,
+    cells,
+    readOnly: false,
+    readOnlyPositions,
+    hideAv,
+    ignoreAv,
+    noPlans: false,
+    empty: !proposedColumns.length,
+  };
 }
 
 // Same rule as the app's editor check: active editor, admin or home folder.

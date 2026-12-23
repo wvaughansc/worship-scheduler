@@ -32,6 +32,20 @@ alter table public.service_types add column if not exists folder_name text;
 alter table public.service_types add column if not exists folder_path text;
 alter table public.service_types add column if not exists pco_campus text;
 
+-- Ignore AV positions (Audio, Video, Lights, Media, Stream) for this folder.
+-- Default false. Seeded ON once for "Greer 9am & 11am Service" only.
+do $$
+begin
+  if not exists (
+    select 1 from information_schema.columns
+    where table_schema = 'public' and table_name = 'service_types' and column_name = 'ignore_av'
+  ) then
+    alter table public.service_types add column ignore_av boolean not null default false;
+    update public.service_types set ignore_av = true where name = 'Greer 9am & 11am Service';
+  end if;
+end
+$$;
+
 -- Who may sign in, which folders they can see, and whether they can edit.
 create table if not exists public.allowlist (
   email text primary key check (email = lower(email)),
