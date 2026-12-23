@@ -16,8 +16,10 @@ export const PCO_NOTE = 'Existing plan in Planning Center';
 export const AV_HIDDEN_NOTE = 'AV positions hidden for this folder.';
 export const NOT_REFRESHED_NOTE = 'This month has not been refreshed from Planning Center recently.';
 export const LOADING_PLANS_MESSAGE = 'Loading plans from Planning Center...';
+export const UPDATING_PLANS_MESSAGE = 'Updating...';
 export const PLANS_FETCH_FAILED_MESSAGE = 'Could not load the latest plans from Planning Center.';
 export const PLAN_STALE_MS = 10 * 60 * 1000;
+export const PLAN_PREFETCH_MAX_IN_FLIGHT = 2;
 
 // True when the page should ask month-plans for fresh Planning Center plans:
 // no schedule_plans row for the folder and month, or its synced_at is older
@@ -27,6 +29,52 @@ export function needsPlanRefresh(planMonth, now = Date.now(), staleMs = PLAN_STA
   const syncedAt = Date.parse(planMonth.synced_at || '');
   if (!Number.isFinite(syncedAt)) return true;
   return now - syncedAt > staleMs;
+}
+
+// What the schedule box shows while plans are loaded:
+// - no saved row: the loading message.
+// - saved but stale row: render it right away with a small "Updating..." hint.
+// - fresh row: no hint and no fetch.
+export function planLoadState(planMonth, now = Date.now()) {
+  const refresh = needsPlanRefresh(planMonth, now);
+  return { refresh, loading: refresh && !planMonth, updating: refresh && !!planMonth };
+}
+
+// Move a YYYY-MM month by delta months (for example -1 or +1).
+export function shiftPlanMonth(month, delta) {
+  const m = /^(\d{4})-(\d{2})$/.exec(String(month || '').trim());
+  if (!m) return '';
+  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1 + Number(delta || 0), 1));
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+}
+
+// Ordered months to quietly prefetch in the background:
+// current folder: previous, current, next; other folders: current, next.
+// Each folder and month appears at most once.
+export function planPrefetchTargets(options = {}) {
+  const currentFolderId = String(options.currentFolderId || '').trim();
+  const month = String(options.month || '').trim();
+  const targets = [];
+  const seen = new Set();
+  const add = (folderId, m) => {
+    const id = String(folderId || '').trim();
+    if (!id || !/^\d{4}-\d{2}$/.test(m)) return;
+    const key = `${id}|${m}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    targets.push({ folderId: id, month: m });
+  };
+  if (currentFolderId) {
+    add(currentFolderId, shiftPlanMonth(month, -1));
+    add(currentFolderId, month);
+    add(currentFolderId, shiftPlanMonth(month, 1));
+  }
+  for (const id of Array.isArray(options.otherFolderIds) ? options.otherFolderIds : []) {
+    if (String(id || '').trim() === currentFolderId) continue;
+    add(id, month);
+    add(id, shiftPlanMonth(month, 1));
+  }
+  return targets;
 }
 
 // What the page does with the month-plans function response.

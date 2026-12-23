@@ -6,7 +6,7 @@
 // Secrets: PCO_CLIENT_ID, PCO_CLIENT_SECRET, SUPABASE_URL,
 // SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY. No secret is ever returned.
 
-import { buildPlanRecord, plansForMonthRecords, localDate, collapse } from './plan-mapping.js';
+import { buildPlanRecord, plansForMonthRecords, localDate } from './plan-mapping.js';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -41,58 +41,48 @@ function base64(text) {
   return Buffer.from(text, 'utf8').toString('base64');
 }
 
-// PCO access token cache, kept for the lifetime of the function instance.
-const tokenCache = new Map();
+// Planning Center people cache, kept for the lifetime of the function instance.
+// Repeat calls skip GET /people for about 10 minutes.
+const PEOPLE_TTL_MS = 10 * 60 * 1000;
+const peopleCache = new Map();
 
-export function resetPcoTokenCache() {
-  tokenCache.clear();
+export function resetPeopleCache() {
+  peopleCache.clear();
+}
+
+// Planning Center accepts Basic auth with the client id and secret directly
+// (the same header scripts/pco.mjs sends). No token endpoint request is made.
+function pcoAuthHeader(env) {
+  const id = String(env.PCO_CLIENT_ID || '').trim();
+  const secret = String(env.PCO_CLIENT_SECRET || '').trim();
+  return 'Basic ' + base64(`${id}:${secret}`);
 }
 
 function pcoBase(env) {
   return String(env.PCO_API_BASE || 'https://api.planningcenteronline.com/services/v2').replace(/\/+$/, '');
 }
 
-function pcoTokenUrl(env) {
-  if (env.PCO_TOKEN_URL) return String(env.PCO_TOKEN_URL);
-  return pcoBase(env).replace(/\/services\/v2$/i, '') + '/oauth/token';
-}
-
-// OAuth client credentials flow with the PCO id and secret. The token is
-// cached in function memory. If the token endpoint does not accept the
-// credentials, fall back to Basic auth with the same id and secret (the same
-// header scripts/pco.mjs sends).
-async function pcoAuthHeaders(env, fetchImpl, nowMs) {
-  const id = String(env.PCO_CLIENT_ID || '').trim();
-  const secret = String(env.PCO_CLIENT_SECRET || '').trim();
-  const url = pcoTokenUrl(env);
-  const cacheKey = `${url}|${id}`;
-  const cached = tokenCache.get(cacheKey);
-  if (cached && cached.expiresAt > nowMs + 60000) {
-    return { Authorization: `Bearer ${cached.token}` };
+// Run async work over a list with at most `limit` tasks in progress. Results
+// come back in the same order as the input.
+async function mapWithConcurrency(items, limit, fn) {
+  const list = Array.isArray(items) ? items : [];
+  const out = new Array(list.length);
+  let next = 0;
+  const workers = [];
+  const count = Math.max(1, Math.min(Number(limit) || 1, list.length));
+  for (let i = 0; i < count; i++) {
+    workers.push(
+      (async () => {
+        while (true) {
+          const idx = next++;
+          if (idx >= list.length) return;
+          out[idx] = await fn(list[idx], idx);
+        }
+      })()
+    );
   }
-  try {
-    const res = await fetchImpl(url, {
-      method: 'POST',
-      headers: {
-        Authorization: 'Basic ' + base64(`${id}:${secret}`),
-        'Content-Type': 'application/x-www-form-urlencoded',
-        Accept: 'application/json',
-      },
-      body: 'grant_type=client_credentials',
-    });
-    if (res.ok) {
-      const data = await res.json();
-      const token = data && data.access_token;
-      if (token) {
-        const expiresIn = Number(data.expires_in) || 3600;
-        tokenCache.set(cacheKey, { token, expiresAt: nowMs + expiresIn * 1000 });
-        return { Authorization: `Bearer ${token}` };
-      }
-    }
-  } catch (e) {
-    // fall through to Basic auth
-  }
-  return { Authorization: 'Basic ' + base64(`${id}:${secret}`) };
+  await Promise.all(workers);
+  return out;
 }
 
 function pad2(n) {
@@ -120,16 +110,13 @@ function prevMonth(month) {
 }
 
 function makePco({ env, fetchImpl, now }) {
-  let authPromise = null;
-  const authHeaders = () => {
-    if (!authPromise) authPromise = pcoAuthHeaders(env, fetchImpl, now());
-    return authPromise;
-  };
+  const authHeader = pcoAuthHeader(env);
 
   async function get(path) {
-    const headers = { ...(await authHeaders()), Accept: 'application/json', 'User-Agent': 'worship-scheduler' };
+    const headers = { Authorization: authHeader, Accept: 'application/json', 'User-Agent': 'worship-scheduler' };
     const res = await fetchImpl(pcoBase(env) + path, { headers });
     if (!res.ok) {
+      console.error('month-plans: PCO request failed', res.status, path);
       const err = new Error(`PCO request failed (${res.status})`);
       err.status = res.status;
       throw err;
@@ -161,13 +148,19 @@ function makePco({ env, fetchImpl, now }) {
   }
 
   async function allPeople() {
+    const cacheKey = `${pcoBase(env)}|${String(env.PCO_CLIENT_ID || '').trim()}`;
+    const nowMs = now();
+    const cached = peopleCache.get(cacheKey);
+    if (cached && cached.expiresAt > nowMs) return cached.rows;
     const rows = await getAll('/people');
-    return rows
+    const mapped = rows
       .map((p) => ({
         id: String(p.id),
-        fullName: collapse(p.attributes && p.attributes.full_name),
+        fullName: (p.attributes && String(p.attributes.full_name || '').replace(/\s+/g, ' ').trim()) || '',
       }))
       .filter((p) => p.fullName);
+    peopleCache.set(cacheKey, { rows: mapped, expiresAt: nowMs + PEOPLE_TTL_MS });
+    return mapped;
   }
 
   async function plansWindow(serviceTypeId, afterISO, stopDate) {
@@ -234,6 +227,8 @@ function makePco({ env, fetchImpl, now }) {
   return { allPeople, plansWindow, planTimes, teamMembers };
 }
 
+const DETAIL_CONCURRENCY = 4;
+
 export async function handleMonthPlans(req, deps = {}) {
   const fetchImpl = deps.fetchImpl || fetch;
   const env = deps.env || {};
@@ -295,29 +290,26 @@ export async function handleMonthPlans(req, deps = {}) {
   if (!canViewFolder(allow, folderId)) return fail('forbidden', 'You do not have access to this folder.', 403);
 
   if (!String(env.PCO_CLIENT_ID || '').trim() || !String(env.PCO_CLIENT_SECRET || '').trim()) {
+    console.error('month-plans: PCO secrets missing');
     return fail('not_set_up', NOT_SETUP);
   }
 
   try {
     const pco = makePco({ env, fetchImpl, now });
-    const allPeople = await pco.allPeople();
-    const personNameById = new Map(allPeople.map((p) => [p.id, p.fullName]));
 
     // Same window as sync.mjs: start at the previous month, stop at month end,
-    // then keep only the target month.
+    // then keep only the target month. People and the plan list are independent.
     const afterISO = `${prevMonth(month)}-01T00:00:00Z`;
     const stop = monthEnd(month);
-    const plans = await pco.plansWindow(folderId, afterISO, stop);
+    const [allPeople, plans] = await Promise.all([pco.allPeople(), pco.plansWindow(folderId, afterISO, stop)]);
+    const personNameById = new Map(allPeople.map((p) => [p.id, p.fullName]));
 
-    const records = [];
-    for (const plan of plans) {
-      const times = await pco.planTimes(folderId, plan.id);
-      let rows = [];
-      try {
-        rows = await pco.teamMembers(folderId, plan.id);
-      } catch (e) {
-        rows = [];
-      }
+    // Plan details run in parallel with a small cap; results stay in date order.
+    const records = await mapWithConcurrency(plans, DETAIL_CONCURRENCY, async (plan) => {
+      const [times, rows] = await Promise.all([
+        pco.planTimes(folderId, plan.id),
+        pco.teamMembers(folderId, plan.id).catch(() => []),
+      ]);
       const built = buildPlanRecord({
         id: plan.id,
         date: plan.date,
@@ -327,8 +319,8 @@ export async function handleMonthPlans(req, deps = {}) {
         personNameById,
         skipDeclinedShadow: true,
       });
-      records.push(built.record);
-    }
+      return built.record;
+    });
     const monthPlans = plansForMonthRecords(records, month);
     const syncedAt = new Date(now()).toISOString();
 
@@ -338,10 +330,14 @@ export async function handleMonthPlans(req, deps = {}) {
       headers: { ...adminHeaders, Prefer: 'resolution=merge-duplicates,return=minimal' },
       body: JSON.stringify([{ folder_id: folderId, month, plans: monthPlans, synced_at: syncedAt }]),
     });
-    if (!upRes.ok) return fail('failed', FAILED);
+    if (!upRes.ok) {
+      console.error('month-plans: save failed', upRes.status, await upRes.text().catch(() => ''));
+      return fail('failed', FAILED);
+    }
 
     return json({ ok: true, plans: monthPlans, synced_at: syncedAt });
   } catch (e) {
+    console.error('month-plans: failed', e && e.message);
     return fail('failed', FAILED);
   }
 }

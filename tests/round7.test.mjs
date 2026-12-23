@@ -15,7 +15,7 @@ import {
 import {
   handleMonthPlans,
   canViewFolder,
-  resetPcoTokenCache,
+  resetPeopleCache,
 } from '../supabase/functions/_shared/month-plans.js';
 import {
   NO_PLANS_MESSAGE,
@@ -151,7 +151,7 @@ test('plan mapping: shared buildPlanRecord matches the sync schedule_plans shape
 // ---------- 2. month-plans auth and result ----------
 
 test('month-plans rejects a non-allowlisted user and makes no Planning Center call', async () => {
-  resetPcoTokenCache();
+  resetPeopleCache();
   const { calls, fetchImpl } = mockServer({ allow: [] });
   const res = await handleMonthPlans(request(), { fetchImpl, env: ENV, now: () => Date.parse('2026-12-01T12:00:00Z') });
   assert.equal(res.status, 403);
@@ -163,7 +163,7 @@ test('month-plans rejects a non-allowlisted user and makes no Planning Center ca
 });
 
 test('month-plans allows an active read-only viewer for their folder and returns the plans', async () => {
-  resetPcoTokenCache();
+  resetPeopleCache();
   const { calls, fetchImpl } = mockServer({ allow: viewerAllow() });
   const now = Date.parse('2026-12-01T12:00:00Z');
   const res = await handleMonthPlans(request('st1', '2026-12'), { fetchImpl, env: ENV, now: () => now });
@@ -201,7 +201,7 @@ test('month-plans allows an active read-only viewer for their folder and returns
 });
 
 test('month-plans rejects a viewer for another folder and an inactive user', async () => {
-  resetPcoTokenCache();
+  resetPeopleCache();
   const { fetchImpl } = mockServer({ allow: viewerAllow() });
   const res = await handleMonthPlans(request('other', '2026-12'), { fetchImpl, env: ENV, now: () => Date.parse('2026-12-01T12:00:00Z') });
   assert.equal(res.status, 403);
@@ -224,24 +224,23 @@ test('month-plans rejects a viewer for another folder and an inactive user', asy
   assert.equal(noAuth.status, 401);
 });
 
-test('month-plans caches the Planning Center token in function memory and uses Bearer auth', async () => {
-  resetPcoTokenCache();
+test('month-plans uses Basic auth directly and never calls the token endpoint', async () => {
+  resetPeopleCache();
   const { calls, fetchImpl } = mockServer({ allow: viewerAllow() });
   const env = { ...ENV };
   const now = () => Date.parse('2026-12-01T12:00:00Z');
   await handleMonthPlans(request('st1', '2026-12'), { fetchImpl, env, now });
   await handleMonthPlans(request('st1', '2026-12'), { fetchImpl, env, now });
   const tokenCalls = calls.filter((c) => c.url === 'https://pco.test/oauth/token');
-  assert.equal(tokenCalls.length, 1, 'the access token is fetched once and cached');
-  assert.equal(tokenCalls[0].body, 'grant_type=client_credentials');
-  assert.match(tokenCalls[0].headers.Authorization, /^Basic /);
+  assert.equal(tokenCalls.length, 0, 'the token endpoint is never called');
+  const expected = 'Basic ' + Buffer.from('pco-id:pco-secret').toString('base64');
   const pcoCalls = calls.filter((c) => c.url.startsWith('https://pco.test/services/v2/'));
   assert.ok(pcoCalls.length > 0);
-  for (const c of pcoCalls) assert.equal(c.headers.Authorization, 'Bearer tok-1');
+  for (const c of pcoCalls) assert.equal(c.headers.Authorization, expected, 'every Planning Center call uses Basic auth');
 });
 
 test('month-plans saves an empty plans array when Planning Center has no plans that month', async () => {
-  resetPcoTokenCache();
+  resetPeopleCache();
   const { calls, fetchImpl } = mockServer({ allow: viewerAllow() });
   const now = Date.parse('2026-12-01T12:00:00Z');
   const res = await handleMonthPlans(request('st1', '2026-11'), { fetchImpl, env: ENV, now: () => now });
@@ -254,7 +253,7 @@ test('month-plans saves an empty plans array when Planning Center has no plans t
 });
 
 test('month-plans returns a plain message and no secrets when Planning Center fails', async () => {
-  resetPcoTokenCache();
+  resetPeopleCache();
   const fetchImpl = async (url) => {
     const u = String(url);
     if (u.startsWith('https://proj.test/auth/v1/user')) return new Response(JSON.stringify({ email: 'leader@example.com' }));

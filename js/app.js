@@ -41,8 +41,12 @@ import {
   RUN_FAILED_MESSAGE,
   RUN_FORBIDDEN_MESSAGE,
   LOADING_PLANS_MESSAGE,
+  UPDATING_PLANS_MESSAGE,
   PLANS_FETCH_FAILED_MESSAGE,
+  PLAN_PREFETCH_MAX_IN_FLIGHT,
   needsPlanRefresh,
+  planLoadState,
+  planPrefetchTargets,
   planRefreshResult,
   AV_HIDDEN_NOTE,
   plansForMonth,
@@ -85,7 +89,12 @@ const state = {
   planMonth: null,
   planFetchKey: '',
   planLoadingKey: '',
+  planUpdatingKey: '',
   planErrorKey: '',
+  prefetchQueue: [],
+  prefetchSeen: new Set(),
+  prefetchActive: 0,
+  prefetchGen: 0,
   scheduleHistory: [],
   run: null,
   runToken: 0,
@@ -116,7 +125,7 @@ function wireGate() {
   const si = $('#gateSignIn');
   if (si) si.onclick = () => state.api.signInWithGoogle();
   const so = $('#gateSignOut');
-  if (so) so.onclick = async () => { await state.api.signOut(); location.reload(); };
+  if (so) so.onclick = async () => { stopPlanPrefetch(); await state.api.signOut(); location.reload(); };
   const rt = $('#gateRetry');
   if (rt) rt.onclick = () => location.reload();
 }
@@ -211,6 +220,7 @@ function initShell() {
       await showTab();
     });
     $('#signOutBtn').addEventListener('click', async () => {
+      stopPlanPrefetch();
       await state.api.signOut();
       location.reload();
     });
@@ -274,12 +284,19 @@ async function loadSchedule() {
   state.planMonth = planMonth;
   state.scheduleHistory = historyRows || [];
   // Fetch live Planning Center plans when the month is missing or stale.
-  // One in-memory guard per folder and month; never builds a proposal.
+  // A saved stale row shows right away with a small "Updating..." hint; a
+  // missing row shows the loading message. One guard per folder and month;
+  // never builds a proposal.
   const planKey = `${folder.id}|${month}`;
+  if (state.planLoadingKey !== planKey) state.planLoadingKey = '';
+  if (state.planUpdatingKey !== planKey) state.planUpdatingKey = '';
+  const planState = planLoadState(planMonth, Date.now());
   if (needsPlanRefresh(planMonth, Date.now()) && state.planFetchKey !== planKey) {
     state.planFetchKey = planKey;
-    state.planLoadingKey = planKey;
+    state.planPrefetchSeen.add(planKey);
     state.planErrorKey = '';
+    if (planState.loading) state.planLoadingKey = planKey;
+    else state.planUpdatingKey = planKey;
     setTimeout(() => { fetchMonthPlans(folder, month, planKey); }, 0);
   }
   const runKey = `${folder.id}|${month}`;
@@ -341,6 +358,9 @@ async function fetchMonthPlans(folder, month, key) {
   const resp = await callMonthPlans({ folderId: folder.id, month });
   if (state.planFetchKey === key) state.planFetchKey = '';
   if (state.planLoadingKey === key) state.planLoadingKey = '';
+  if (state.planUpdatingKey === key) state.planUpdatingKey = '';
+  // The user may have moved to another folder or month while this ran. Never
+  // clear or replace that month with the result of the old fetch.
   if (!state.folder || state.folder.id !== folder.id || state.month !== month) return;
   const result = planRefreshResult(resp, { folderId: folder.id, month });
   if (result.updated) {
@@ -352,6 +372,96 @@ async function fetchMonthPlans(folder, month, key) {
   }
   // Missing function or network: keep whatever is saved and show no note.
   if (!(state.sched && state.sched.dirty)) renderSchedule();
+}
+
+// ---------- Background plan prefetch ----------
+// Quietly fills saved plans for nearby months and other folders. Prefetches
+// never show loading hints, never create a proposal, and stop on sign out.
+
+function prefetchCanRun() {
+  return !!(state.folder && state.email);
+}
+
+function stopPlanPrefetch() {
+  state.prefetchGen = (state.prefetchGen || 0) + 1;
+  state.prefetchQueue = [];
+  state.prefetchActive = 0;
+}
+
+function enqueuePlanPrefetch(targets) {
+  if (!prefetchCanRun()) return;
+  for (const t of targets || []) {
+    const key = `${t.folderId}|${t.month}`;
+    if (!t.folderId || !t.month || state.prefetchSeen.has(key)) continue;
+    if (state.prefetchQueue.some((q) => q.folderId === t.folderId && q.month === t.month)) continue;
+    state.prefetchQueue.push({ folderId: t.folderId, month: t.month });
+  }
+  pumpPlanPrefetch();
+}
+
+function pumpPlanPrefetch() {
+  const gen = state.prefetchGen;
+  const max = PLAN_PREFETCH_MAX_IN_FLIGHT || 2;
+  while (state.prefetchActive < max && state.prefetchQueue.length) {
+    if (!prefetchCanRun() || state.prefetchGen !== gen) {
+      state.prefetchQueue = [];
+      return;
+    }
+    const item = state.prefetchQueue.shift();
+    const key = `${item.folderId}|${item.month}`;
+    if (state.prefetchSeen.has(key) || state.planFetchKey === key) continue;
+    state.prefetchSeen.add(key);
+    state.prefetchActive += 1;
+    runPlanPrefetch(item, gen)
+      .catch(() => {})
+      .finally(() => {
+        if (state.prefetchGen !== gen) return;
+        state.prefetchActive = Math.max(0, state.prefetchActive - 1);
+        pumpPlanPrefetch();
+      });
+  }
+}
+
+async function runPlanPrefetch(item, gen) {
+  if (!prefetchCanRun() || state.prefetchGen !== gen) return;
+  let rows = [];
+  try {
+    rows = await state.api.select('schedule_plans', `folder_id=eq.${enc(item.folderId)}&month=eq.${enc(item.month)}&select=*`);
+  } catch (e) {
+    rows = [];
+  }
+  if (!prefetchCanRun() || state.prefetchGen !== gen) return;
+  const row = rows && rows[0] ? rows[0] : null;
+  if (!needsPlanRefresh(row, Date.now())) return;
+  const key = `${item.folderId}|${item.month}`;
+  if (state.planFetchKey === key) return;
+  const resp = await callMonthPlans({ folderId: item.folderId, month: item.month });
+  if (!prefetchCanRun() || state.prefetchGen !== gen) return;
+  const result = planRefreshResult(resp, { folderId: item.folderId, month: item.month });
+  if (!result.updated) return;
+  // If the user is looking at this folder and month, update the box in place.
+  // The visible loading state is never changed by a prefetch.
+  if (state.folder && state.folder.id === item.folderId && state.month === item.month) {
+    state.planMonth = result.planMonth;
+    if (state.sched) state.sched.planMonth = result.planMonth;
+    if (!(state.sched && state.sched.dirty)) renderSchedule();
+  }
+}
+
+function queueInitialPlanPrefetch() {
+  if (!prefetchCanRun()) return;
+  const others = visibleFolders()
+    .filter((f) => f.id !== state.folder.id)
+    .map((f) => f.id);
+  enqueuePlanPrefetch(planPrefetchTargets({ currentFolderId: state.folder.id, otherFolderIds: others, month: state.month }));
+}
+
+function queueNeighbourPlanPrefetch() {
+  if (!prefetchCanRun()) return;
+  const targets = planPrefetchTargets({ currentFolderId: state.folder.id, month: state.month }).filter(
+    (t) => t.month !== state.month
+  );
+  enqueuePlanPrefetch(targets);
 }
 
 function hasProposalFor(s) {
@@ -563,6 +673,7 @@ function scheduleCardHtml(s) {
       <h2>${esc(box.title)}</h2>`;
   const planKey = `${folder.id}|${month}`;
   if (state.planLoadingKey === planKey) html += `<p class="hint loading-plans" style="margin:0 0 8px">${esc(LOADING_PLANS_MESSAGE)}</p>`;
+  if (state.planUpdatingKey === planKey) html += `<p class="hint updating-plans" style="margin:0 0 8px">${esc(UPDATING_PLANS_MESSAGE)}</p>`;
   if (state.planErrorKey === planKey) html += `<p class="hint plan-error" style="margin:0 0 8px">${esc(PLANS_FETCH_FAILED_MESSAGE)}</p>`;
   if (box.refreshNote) html += `<p class="hint refresh-note" style="margin:0 0 8px">${esc(box.refreshNote)}</p>`;
   if (hasProposal) {
@@ -1641,6 +1752,7 @@ async function onChange(e) {
       }
       renderHeader();
       await loadSchedule();
+      queueNeighbourPlanPrefetch();
       return;
     }
 
@@ -1969,6 +2081,7 @@ async function boot() {
     showApp();
     initShell();
     await showTab();
+    queueInitialPlanPrefetch();
   } catch (err) {
     console.error(err);
     gate(`<h1>Could not open the app</h1><p>Try again in a minute.</p><div class="g-actions"><button class="btn" id="gateRetry" type="button">Try again</button></div>`);
