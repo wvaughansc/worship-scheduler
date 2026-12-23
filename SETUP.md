@@ -18,7 +18,7 @@ This file lists exactly what to click. The code is already in `wvaughansc/worshi
 ## 2. Create the tables and security rules
 
 1. In the Supabase dashboard for the new project, open **SQL Editor -> New query**.
-2. Paste the entire contents of `sql/schema.sql` from this repo and click **Run**.
+2. Paste the entire contents of `sql/schema.sql` from this repo and click **Run**. (Upgrading an existing project: run the same file again. It is safe to run more than once and adds the `service_types.campus` column used for campus overrides.)
 3. The last statement adds the first allowlist row for `wvaughan@gracechurchsc.org` (editor, admin). If Will's Google / Planning Center email is different, run:
    ```sql
    update public.allowlist set email = 'his-real-email@example.com' where email = 'wvaughan@gracechurchsc.org';
@@ -90,6 +90,7 @@ In GitHub: repo `wvaughansc/worship-scheduler` -> **Settings -> Secrets and vari
    - Snapshots all Planning Center people into `pco_people`.
    - Builds the roster for each target folder from the people on its Planning Center teams only. The full Planning Center people list is saved to `pco_people` for the rules search box, not as the roster.
    - Seeds Greer rules for the Greer adult folder (see README); other folders get an empty rules file (default: at most once a month, no back-to-back).
+   - Upgrades stored rules from `schemaVersion` 1 to 2 when needed (and applies the new Greer seed values where the stored value still matches the old seed).
    - Writes the month's proposal to `schedules`.
 3. If the Action fails, open the run log. The usual causes are a missing secret or a Supabase URL/key mismatch.
 
@@ -98,7 +99,8 @@ In GitHub: repo `wvaughansc/worship-scheduler` -> **Settings -> Secrets and vari
 1. Open `https://wvaughansc.github.io/worship-scheduler/` and click **Sign in with Google** with the allowlisted email.
 2. Open the **Access** tab (admin only):
    - Turn on the folders you want the Action to build (Students, Forge, ...).
-   - Add each worship leader's email: role Editor or Viewer, tick the folders they can see, choose their home folder, press **Save** on their row. Editors can change rules and save schedule edits only in their home folder; other folders open read-only. Viewers are read-only everywhere.
+   - Folders are grouped by campus. Each folder has a campus field: type a campus to override the name prefix, or leave it blank to use the prefix.
+   - Add each worship leader's email: role Editor or Viewer, tick the campus or individual folders they can see (a campus checkbox ticks or clears every folder in that campus), choose their home folder, press **Save** on their row. Editors can change rules and save schedule edits only in their home folder; other folders open read-only. Viewers are read-only everywhere.
 3. Open the **Rules** tab for a folder to review or change rules, or click **Start with AI** to copy the prompt plus the current rules file. Paste the AI's JSON answer into **Import rules -> Check file -> Confirm and save**.
 4. Run the Action again with the new folder enabled to build its first proposal.
 

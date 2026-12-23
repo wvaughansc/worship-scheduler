@@ -12,11 +12,16 @@ create table if not exists public.service_types (
   name text not null default '',
   enabled boolean not null default false,
   sort integer not null default 0,
+  campus text not null default '',
   roster jsonb not null default '[]'::jsonb,
   positions jsonb not null default '[]'::jsonb,
   last_synced_at timestamptz,
   created_at timestamptz not null default now()
 );
+
+-- Campus override for existing databases (safe to run again).
+-- Empty means: derive the campus from the service type name prefix.
+alter table public.service_types add column if not exists campus text not null default '';
 
 -- Who may sign in, which folders they can see, and whether they can edit.
 create table if not exists public.allowlist (

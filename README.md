@@ -46,21 +46,23 @@ tests/                     engine, validator and Greer rule tests (npm test)
 
 Rules belong to one service type. Students/Forge has its own file, fully separate from Sunday morning. No cross-folder counting is done. The app-wide default for a new folder is **at most once a month**, and leaders set exceptions per person.
 
-The exact format is defined in `engine/rules-format.js` and is described in plain text to the AI by `engine/ai-prompt.js`. In short:
+The exact format is defined in `engine/rules-format.js` and is described in plain text to the AI by `engine/ai-prompt.js`. The current format is **`schemaVersion`: 2**. Files with `schemaVersion` 1 are rejected on import (the error names the expected version). Rules already stored in Supabase are migrated on load and on each Action run: only the version is bumped, plus the new Greer seed values where the stored value still matches the old v1 Greer seed (vocals `no_limit` -> `twice_a_month`, Will's `defaultPosition`, Scott's `ignoreOtherAssignments: ["Cabin"]`, Max's replacement and person cap 5); any leader edit is kept. In short:
 
 - `defaults`: `{ "frequency": "once_a_month", "noBackToBack": true }`
 - `people`: one object per person with fixed fields:
-  - `frequency`: `every_week`, `every_other_week`, `once_a_month`, `never`, `no_limit`
-  - `maxPerMonth`: whole number 1-10 or null (optional extra cap)
+  - `frequency`: `every_week`, `every_other_week`, `once_a_month`, `twice_a_month`, `never`, `no_limit`
+  - `maxPerMonth`: whole number 1-10 or null (optional extra cap; overrides the frequency cap)
   - `priority`: true/false (schedule first)
   - `exemptRest`: true/false (exempt from the rest / back-to-back rule)
+  - `defaultPosition`: optional position name. The engine strongly prefers this person in that position and avoids putting them in another position unless needed; an off-position assignment is flagged for attention.
+  - `ignoreOtherAssignments`: optional array of text matches (for example `["Cabin"]`), matched case-insensitively against an assignment's team or position name in another service. Matching assignments are skipped in the availability/conflict check, never shown as conflicts or other commitments, and not counted in previous-month workload for this folder.
   - `cannotShareSundayWith`: array of names
   - `positions`: optional override, normally omitted (uses the Planning Center team positions)
   - `onTeam`: informational, false for someone picked by search who is not on the team yet
   - `note`: optional free text, **ignored by the scheduler**
 - `pairs`: `{ "people": ["A", "B"], "rule": "never_together" | "last_resort" }`
 - `positionRules`: `{ "rule": "never_same_sunday", "positions": ["Electric Guitar", "Strings"] }`
-- `replacements`: `{ "for": "Will Vaughan", "by": "Max Borden", "position": "Worship Leader", "when": "when_available", "maxPerMonth": 1 }`
+- `replacements`: `{ "for": "Will Vaughan", "by": "Max Borden", "position": "Worship Leader", "when": "when_available", "maxPerMonth": 5 }` (limit 1-10; editable in the Rules tab)
 - `preferences`: soft `avoid`/`prefer` per person and position.
 
 Anything the validator does not recognize (unknown field, person, position or value, wrong folder id) is rejected. The import box shows a diff and saves only after the leader confirms.
@@ -69,7 +71,7 @@ Anything the validator does not recognize (unknown field, person, position or va
 
 Seeded automatically the first time the Action builds the Greer adult folder (or any folder name that looks like Greer 9am/11am/Adult and not Students/Forge/Kids/Youth):
 
-- Will Vaughan: every week, schedule first, exempt from rest rules, default worship leader
+- Will Vaughan: every week, schedule first, exempt from rest rules, `defaultPosition` Worship Leader
 - Todd Singletary: every week, schedule first, exempt from rest rules, host
 - Tony White: every other week
 - Keegan Davis: once a month
@@ -77,8 +79,9 @@ Seeded automatically the first time the Action builds the Greer adult folder (or
 - Tyler King and Laura Lynn King: never together (pair rule `never_together`)
 - Brittany Saunders: at most twice a month (`maxPerMonth: 2`)
 - Electric Guitar and Strings: never in the same service (`positionRule`)
-- Max Borden replaces Will Vaughan as Worship Leader when available, once a month (`replacement` rule)
-- Vocalists: no monthly cap, with the "more than two assignments" review flag
+- Max Borden: replaces Will Vaughan as Worship Leader when available, up to 5 services a month (`replacement` rule, `maxPerMonth: 5`); his own rule is `no_limit` with `maxPerMonth: 5` so the replacement can be used. His Planning Center blockouts still keep him off blocked dates.
+- Scott Lundin: `ignoreOtherAssignments: ["Cabin"]` so his Cabin assignment is not treated as a conflict or counted in previous-month workload
+- Vocalists: `twice_a_month` (up to 2 services a month)
 - No back-to-back services (default rest rule)
 - Soft preferences: Garrett DuBose avoid Bass Guitar; Scott Lundin avoid Drums, prefer Bass Guitar
 
@@ -110,4 +113,10 @@ npm test
 - **Schedule tab.** Table of the month's plans (one column per plan, midweek or Saturday plans are normal rows), per-slot dropdowns that re-check live, workload summary, violations/exceptions (critical, attention, notes), final recommendation, copy table, and optional Save changes (stored as `manual_edits`; Reset returns to the generated proposal).
 - **Rules tab.** Per-person table built from the folder's team roster only (the people on that service type's team in Planning Center). Extra people do not get a row. Fixed choices for every person, pair rules, position rules, app-wide default, optional advanced replacement rules and preferences, add-person search across all Planning Center people (a person outside the team gets a flagged note to add them to the team in Planning Center; the next sync brings them into the roster and they get a row), **Start with AI** (one copy action with the current rules file plus the format and people lists), and **Import rules** (check -> diff -> confirm -> save). The scheduling engine uses the same team roster for assignments and workload/rest counts.
 - **History tab.** Last 10 versions with who changed what, and restore.
-- **Access tab (admin).** Turn folders on/off, manage the allowlist (email, role, admin, folders, home folder, active).
+- **Access tab (admin).** Turn folders on/off, edit a folder's campus override, manage the allowlist (email, role, admin, folders, home folder, active).
+
+### Campus tree
+
+Folders (Planning Center service types) are grouped by campus. The campus comes from the service type name prefix (the text before the first space, ignoring case: `Greer 9am & 11am Service` -> Greer, `Pelham Students` -> Pelham). A name with no sensible prefix (for example `9am Service`) is grouped under the full service type name. Admins can type a campus override on a folder in the Access tab (`service_types.campus`; empty means derive from the name).
+
+The Access tab shows folders grouped by campus; the folder dropdown uses the same campus groups. In the allowlist, each row has a campus tree: a campus checkbox ticks or clears every folder in that campus, shows checked when all are ticked and a partial state when only some are, and a small arrow expands/collapses the individual folder checkboxes. Only ticked folders can be chosen as the home folder.

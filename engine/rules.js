@@ -64,6 +64,13 @@ export function emptyRules(folder = {}, options = {}) {
   };
 }
 
+// Folder names that look like the Greer adult worship service (not students, forge, kids, youth).
+export function isGreerAdultFolder(name) {
+  const n = String(name || '');
+  if (/student|forge|youth|kids|children|middle|high\s*school/i.test(n)) return false;
+  return /greer/i.test(n) && /(9\s*&\s*11|9\s*am|adult|sunday|worship)/i.test(n);
+}
+
 // Greer Adult Worship rules carried over from desk_widget/scheduler-rules.js.
 export function greerRules(folder = {}) {
   return {
@@ -88,6 +95,7 @@ export function greerRules(folder = {}) {
         frequency: 'every_week',
         priority: true,
         exemptRest: true,
+        defaultPosition: 'Worship Leader',
         note: 'Default worship leader.',
       },
       'Todd Singletary': {
@@ -109,14 +117,14 @@ export function greerRules(folder = {}) {
         note: 'Drums. Never with Jenn Davis except last resort.',
       },
       'Jenn Davis': {
-        frequency: 'no_limit',
-        note: 'Vocals. Never with Chris Davis except last resort.',
+        frequency: 'twice_a_month',
+        note: 'Vocals. Up to twice a month. Never with Chris Davis except last resort.',
       },
-      'Catherine Peaden': { frequency: 'no_limit', note: 'Vocals. More than two services a month should be avoided.' },
-      'Hannah Williams': { frequency: 'no_limit', note: 'Vocals. More than two services a month should be avoided.' },
-      'Heather Nichols': { frequency: 'no_limit', note: 'Vocals. More than two services a month should be avoided.' },
-      'Lindsey Sunde': { frequency: 'no_limit', note: 'Vocals. More than two services a month should be avoided.' },
-      'Shelby Rice': { frequency: 'no_limit', note: 'Vocals. More than two services a month should be avoided.' },
+      'Catherine Peaden': { frequency: 'twice_a_month', note: 'Vocals. Up to twice a month.' },
+      'Hannah Williams': { frequency: 'twice_a_month', note: 'Vocals. Up to twice a month.' },
+      'Heather Nichols': { frequency: 'twice_a_month', note: 'Vocals. Up to twice a month.' },
+      'Lindsey Sunde': { frequency: 'twice_a_month', note: 'Vocals. Up to twice a month.' },
+      'Shelby Rice': { frequency: 'twice_a_month', note: 'Vocals. Up to twice a month.' },
       'Tyler King': {
         frequency: 'no_limit',
         note: 'Drums. Never in the same service as Laura Lynn King.',
@@ -131,8 +139,13 @@ export function greerRules(folder = {}) {
         note: 'Strings. Twice a month is the maximum; once is preferable.',
       },
       'Max Borden': {
-        frequency: 'once_a_month',
-        note: 'Leads in place of Will Vaughan once a month when available; otherwise plays keys.',
+        frequency: 'no_limit',
+        maxPerMonth: 5,
+        note: 'Leads in place of Will Vaughan up to 5 services a month when available; otherwise plays keys.',
+      },
+      'Scott Lundin': {
+        ignoreOtherAssignments: ['Cabin'],
+        note: 'Bass guitar preferred. Ignore his Cabin assignment when checking conflicts and workload.',
       },
     },
     pairs: [
@@ -160,8 +173,8 @@ export function greerRules(folder = {}) {
         by: 'Max Borden',
         position: 'Worship Leader',
         when: 'when_available',
-        maxPerMonth: 1,
-        note: 'Max Borden replaces Will Vaughan when available, once a month.',
+        maxPerMonth: 5,
+        note: 'Max Borden replaces Will Vaughan as Worship Leader when available, up to 5 services a month.',
       },
     ],
     preferences: [
@@ -180,6 +193,71 @@ export function greerRulesForFolder(folder, pcoPositions = []) {
   base.positions = positions;
   base.requiredPositions = base.requiredPositions.filter((p) => positions.includes(p));
   return base;
+}
+
+// Upgrade a stored rules file to the current schema version.
+// schemaVersion 1 -> 2: only additive changes (new optional person fields and the
+// new "twice_a_month" frequency), so the file stays valid and is migrated cleanly.
+// For the Greer adult folder, the new Greer seed values are applied only where the
+// stored value still matches the old v1 seed. Imported files are not migrated:
+// the validator rejects any file whose schemaVersion is not current.
+export function migrateRules(input, folder = {}, options = {}) {
+  if (!isObj(input)) return input;
+  if (input.schemaVersion === SCHEMA_VERSION) return input;
+  if (input.schemaVersion !== 1 || SCHEMA_VERSION !== 2) return input;
+  const out = JSON.parse(JSON.stringify(input));
+  out.schemaVersion = SCHEMA_VERSION;
+  if (isGreerAdultFolder(folder && folder.name)) upgradeGreerRulesV1(out);
+  void options;
+  return out;
+}
+
+function upgradeGreerRulesV1(rules) {
+  const people = isObj(rules.people) ? rules.people : {};
+  // Vocals: old seed was no_limit with the "more than two" note.
+  const vocals = ['Jenn Davis', 'Catherine Peaden', 'Hannah Williams', 'Heather Nichols', 'Lindsey Sunde', 'Shelby Rice'];
+  for (const name of vocals) {
+    const rule = people[name];
+    if (!rule || rule.frequency !== 'no_limit') continue;
+    // Only upgrade the old v1 seed notes; a note the user changed is kept.
+    const oldNote = String(rule.note || '');
+    const isOldSeed = !oldNote
+      || oldNote === 'Vocals. More than two services a month should be avoided.'
+      || oldNote === 'Vocals. Never with Chris Davis except last resort.';
+    if (!isOldSeed) continue;
+    rule.frequency = 'twice_a_month';
+    rule.note = name === 'Jenn Davis'
+      ? 'Vocals. Up to twice a month. Never with Chris Davis except last resort.'
+      : 'Vocals. Up to twice a month.';
+  }
+  // Will Vaughan: default position Worship Leader.
+  const will = people['Will Vaughan'];
+  if (will && will.frequency === 'every_week' && !will.defaultPosition) will.defaultPosition = 'Worship Leader';
+  // Max Borden: replacement up to 5 services a month, so his own cap must allow it.
+  const max = people['Max Borden'];
+  if (max && max.frequency === 'once_a_month' && max.maxPerMonth == null) {
+    max.frequency = 'no_limit';
+    max.maxPerMonth = 5;
+    max.note = 'Leads in place of Will Vaughan up to 5 services a month when available; otherwise plays keys.';
+  }
+  // Scott Lundin: ignore his Cabin assignment.
+  const scott = people['Scott Lundin'];
+  if (!scott) {
+    people['Scott Lundin'] = {
+      ignoreOtherAssignments: ['Cabin'],
+      note: 'Bass guitar preferred. Ignore his Cabin assignment when checking conflicts and workload.',
+    };
+  } else if (!Array.isArray(scott.ignoreOtherAssignments) || !scott.ignoreOtherAssignments.length) {
+    scott.ignoreOtherAssignments = ['Cabin'];
+  }
+  rules.people = people;
+  // Replacement for Will by Max: old seed limit was 1.
+  for (const rep of rules.replacements || []) {
+    if (rep.for === 'Will Vaughan' && rep.by === 'Max Borden' && rep.position === 'Worship Leader' && (rep.maxPerMonth == null || rep.maxPerMonth === 1)) {
+      rep.maxPerMonth = 5;
+      rep.note = 'Max Borden replaces Will Vaughan as Worship Leader when available, up to 5 services a month.';
+    }
+  }
 }
 
 // Validate and normalize a rules file. Strict: anything not in the schema is an
@@ -339,6 +417,29 @@ export function validateRules(input, options = {}) {
             if (list.length) out.cannotShareSundayWith = list;
           }
         }
+        if (value.defaultPosition != null) {
+          if (typeof value.defaultPosition !== 'string') err(`"defaultPosition" for "${name}" must be a position name.`);
+          else {
+            const pos = canonPosition(value.defaultPosition);
+            if (!pos || !positionKnown(pos)) err(`Unknown position "${value.defaultPosition}" in "defaultPosition" for "${name}".`);
+            else out.defaultPosition = pos;
+          }
+        }
+        if (value.ignoreOtherAssignments != null) {
+          if (!Array.isArray(value.ignoreOtherAssignments)) err(`"ignoreOtherAssignments" for "${name}" must be an array of text matches.`);
+          else {
+            const list = [];
+            for (const rawText of value.ignoreOtherAssignments) {
+              if (typeof rawText !== 'string' || !rawText.trim()) {
+                err(`"ignoreOtherAssignments" for "${name}" must contain only non-empty text.`);
+                continue;
+              }
+              const text = rawText.trim().slice(0, 100);
+              if (!list.some((x) => x.toLowerCase() === text.toLowerCase())) list.push(text);
+            }
+            if (list.length) out.ignoreOtherAssignments = list;
+          }
+        }
         if (value.positions != null) {
           if (!Array.isArray(value.positions)) err(`"positions" for "${name}" must be an array of position names or null.`);
           else {
@@ -438,7 +539,7 @@ export function validateRules(input, options = {}) {
         const when = item.when == null ? 'when_available' : item.when;
         if (!WHEN_VALUES.has(when)) { err(`${where}.when must be one of: ${[...WHEN_VALUES].join(', ')}.`); return; }
         const max = item.maxPerMonth == null ? 1 : item.maxPerMonth;
-        if (!Number.isInteger(max) || max < 1 || max > 4) { err(`${where}.maxPerMonth must be a whole number from 1 to 4.`); return; }
+        if (!Number.isInteger(max) || max < 1 || max > 10) { err(`${where}.maxPerMonth must be a whole number from 1 to 10.`); return; }
         const out = { for: forName, by: byName, position: pos, when, maxPerMonth: max };
         if (item.note != null) {
           if (typeof item.note !== 'string') err(`${where}.note must be text.`);
@@ -529,6 +630,10 @@ function personSummary(rule, defaults) {
   if (rule.cannotShareSundayWith && rule.cannotShareSundayWith.length) {
     parts.push(`never with ${rule.cannotShareSundayWith.join(', ')}`);
   }
+  if (rule.defaultPosition) parts.push(`default position: ${rule.defaultPosition}`);
+  if (rule.ignoreOtherAssignments && rule.ignoreOtherAssignments.length) {
+    parts.push(`ignores other assignments: ${rule.ignoreOtherAssignments.join(', ')}`);
+  }
   if (rule.positions && rule.positions.length) parts.push(`positions: ${rule.positions.join(', ')}`);
   return parts.join('; ');
 }
@@ -584,6 +689,8 @@ export function diffRules(oldRules, newRules) {
       ['maxPerMonth', 'max per month', (v) => (v == null ? 'default' : String(v))],
       ['priority', 'schedule first', (v) => (v ? 'yes' : 'no')],
       ['exemptRest', 'exempt from rest rules', (v) => (v ? 'yes' : 'no')],
+      ['defaultPosition', 'default position', (v) => v || 'none'],
+      ['ignoreOtherAssignments', 'ignored other assignments', (v) => (v && v.length ? v.join(', ') : 'none')],
       ['positions', 'positions', (v) => (v && v.length ? v.join(', ') : 'team default')],
       ['note', 'note', (v) => (v ? 'changed' : 'cleared')],
     ];
@@ -616,7 +723,7 @@ export function diffRules(oldRules, newRules) {
   for (const [key, p] of nPos) if (!oPos.has(key)) changes.push(`Added position rule: ${p.positions.join(' and ')} — ${positionRuleLabel(p.rule)}.`);
   for (const [key, p] of oPos) if (!nPos.has(key)) changes.push(`Removed position rule: ${p.positions.join(' and ')} — ${positionRuleLabel(p.rule)}.`);
 
-  const repLabel = (r) => `${r.by} replaces ${r.for} as ${r.position} when available${r.maxPerMonth && r.maxPerMonth !== 1 ? `, up to ${r.maxPerMonth} times a month` : ''}`;
+  const repLabel = (r) => `${r.by} replaces ${r.for} as ${r.position} when available${r.maxPerMonth && r.maxPerMonth !== 1 ? `, up to ${r.maxPerMonth} services a month` : ', once a month'}`;
   const oRep = new Map((o.replacements || []).map((r) => [`${r.for}|${r.by}|${r.position}`, r]));
   const nRep = new Map((n.replacements || []).map((r) => [`${r.for}|${r.by}|${r.position}`, r]));
   for (const [key, r] of nRep) {

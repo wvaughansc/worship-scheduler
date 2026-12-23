@@ -42,8 +42,8 @@ export function buildAiPrompt({ folder, rules, roster, pcoPeople, positions }) {
   lines.push(describeRulesFormat());
   lines.push('');
   lines.push('## What to do');
-  lines.push('1. Ask me what rules I want for this folder. Good questions: how often each person or role should serve, who must never serve together, which positions must never be in the same service, which people are priority or exempt from rest rules, and any replacement rules.');
-  lines.push('2. Return the complete rules file as one JSON object. Keep the current rules I already have unless I ask to change them.');
+  lines.push('1. Ask me what rules I want for this folder. Good questions: how often each person or role should serve (every week, every other week, up to twice a month, once a month, never, or no limit), who must never serve together, which positions must never be in the same service, which people are priority or exempt from rest rules, which position each person usually fills (defaultPosition), which assignments in other services to ignore (ignoreOtherAssignments, for example a Cabin team assignment), and any replacement rules with their monthly limit (maxPerMonth, 1 to 10).');
+  lines.push('2. Return the complete rules file as one JSON object with "schemaVersion": 2. Keep the current rules I already have unless I ask to change them.');
   lines.push('3. Use only people and positions from the lists above. Use the exact field names and values from the format section. Do not invent new fields.');
   lines.push('4. After the JSON, add a short plain-language list of what you changed from the current rules file.');
 

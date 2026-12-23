@@ -6,6 +6,7 @@ import {
   hydrateContext,
   checkSchedule,
   scheduleToText,
+  matchesIgnoredAssignment,
 } from '../engine/engine.js';
 import {
   greerRules,
@@ -13,11 +14,15 @@ import {
   emptyRules,
   validateRules,
   diffRules,
+  migrateRules,
 } from '../engine/rules.js';
 import { buildAiPrompt } from '../engine/ai-prompt.js';
-import { describeRulesFormat } from '../engine/rules-format.js';
+import { describeRulesFormat, SCHEMA_VERSION } from '../engine/rules-format.js';
 import { diffDays, addDays, monthLabel, defaultPlanMonth } from '../engine/dates.js';
 import { teamPeople, splitRulePeople, searchPeople, teamNote } from '../engine/rules-view.js';
+import { folderCampus, buildCampusTree, campusSelectionState, toggleCampusSelection } from '../engine/campus.js';
+
+const V = SCHEMA_VERSION;
 
 const GREER_ROSTER_MAP = {
   'Bass Guitar': ['Tony White', 'Scott Lundin', 'Garrett DuBose', 'Camden Cunningham'],
@@ -97,10 +102,16 @@ test('Greer rules validate against the Greer roster and positions', () => {
   assert.equal(v.rules.people['Tony White'].frequency, 'every_other_week');
   assert.equal(v.rules.people['Keegan Davis'].frequency, 'once_a_month');
   assert.equal(v.rules.people['Will Vaughan'].exemptRest, true);
+  assert.equal(v.rules.people['Will Vaughan'].defaultPosition, 'Worship Leader');
   assert.equal(v.rules.people['Brittany Saunders'].maxPerMonth, 2);
+  assert.equal(v.rules.people['Jenn Davis'].frequency, 'twice_a_month');
+  assert.equal(v.rules.people['Catherine Peaden'].frequency, 'twice_a_month');
+  assert.deepEqual(v.rules.people['Scott Lundin'].ignoreOtherAssignments, ['Cabin']);
+  assert.equal(v.rules.people['Max Borden'].maxPerMonth, 5);
   assert.equal(v.rules.pairs.length, 2);
   assert.equal(v.rules.positionRules[0].positions.join('|'), 'Electric Guitar|Strings');
   assert.equal(v.rules.replacements[0].by, 'Max Borden');
+  assert.equal(v.rules.replacements[0].maxPerMonth, 5);
 });
 
 test('validator rejects unknown fields, people, values and wrong folder', () => {
@@ -108,27 +119,27 @@ test('validator rejects unknown fields, people, values and wrong folder', () => 
   const roster = ['Alex Smith', 'Sam Jones'];
   const opts = { rosterNames: roster, allowedPositions: ['Vocals', 'Keys'], folderId: 'f1', folderName: 'Greer Students' };
 
-  let v = validateRules({ schemaVersion: 1, positions: ['Vocals'], bogus: true }, opts);
+  let v = validateRules({ schemaVersion: V, positions: ['Vocals'], bogus: true }, opts);
   assert.equal(v.ok, false);
   assert.match(v.errors.join(' '), /Unknown top-level field: "bogus"/);
 
-  v = validateRules({ schemaVersion: 1, positions: ['Vocals'], people: { 'Nobody Here': { frequency: 'never' } } }, opts);
+  v = validateRules({ schemaVersion: V, positions: ['Vocals'], people: { 'Nobody Here': { frequency: 'never' } } }, opts);
   assert.equal(v.ok, false);
   assert.match(v.errors.join(' '), /Unknown person: "Nobody Here"/);
 
-  v = validateRules({ schemaVersion: 1, positions: ['Vocals'], people: { 'Alex Smith': { frequency: 'sometimes' } } }, opts);
+  v = validateRules({ schemaVersion: V, positions: ['Vocals'], people: { 'Alex Smith': { frequency: 'sometimes' } } }, opts);
   assert.equal(v.ok, false);
   assert.match(v.errors.join(' '), /frequency/);
 
-  v = validateRules({ schemaVersion: 1, positions: ['Vocals'], people: { 'Alex Smith': { rule: 'free text' } } }, opts);
+  v = validateRules({ schemaVersion: V, positions: ['Vocals'], people: { 'Alex Smith': { rule: 'free text' } } }, opts);
   assert.equal(v.ok, false);
   assert.match(v.errors.join(' '), /Unknown field "rule"/);
 
-  v = validateRules({ schemaVersion: 1, folderId: 'other', positions: ['Vocals'] }, opts);
+  v = validateRules({ schemaVersion: V, folderId: 'other', positions: ['Vocals'] }, opts);
   assert.equal(v.ok, false);
   assert.match(v.errors.join(' '), /folder id/);
 
-  v = validateRules({ schemaVersion: 1, positions: ['Vocals'], pairs: [{ people: ['Alex Smith', 'Alex Smith'], rule: 'never_together' }] }, opts);
+  v = validateRules({ schemaVersion: V, positions: ['Vocals'], pairs: [{ people: ['Alex Smith', 'Alex Smith'], rule: 'never_together' }] }, opts);
   assert.equal(v.ok, false);
 
   v = validateRules('not json', opts);
@@ -151,7 +162,7 @@ test('brand-new folder accepts an empty rules file and fills defaults', () => {
   assert.equal(v.rules.defaults.noBackToBack, true);
   assert.deepEqual(v.rules.people, {});
 
-  const minimal = validateRules({ schemaVersion: 1, positions: ['Vocals'] }, { rosterNames: [], allowedPositions: ['Vocals'], folderId: 'x' });
+  const minimal = validateRules({ schemaVersion: V, positions: ['Vocals'] }, { rosterNames: [], allowedPositions: ['Vocals'], folderId: 'x' });
   assert.equal(minimal.ok, true);
 });
 
@@ -186,14 +197,14 @@ test('Greer proposal: fills all required positions, no critical violations, rota
     assert.equal((slots['Vocals'] || []).length, 2, `${row.date} needs 2 vocals`);
   }
 
-  // Will leads most weeks; Max replaces him once as Worship Leader.
+  // Max replaces Will as Worship Leader up to 5 services a month when available.
   const leaders = {};
   for (const row of out.rows) {
     const l = (out.schedule[row.key]['Worship Leader'] || [])[0];
     leaders[l] = (leaders[l] || 0) + 1;
   }
-  assert.equal(leaders['Max Borden'], 1, JSON.stringify(leaders));
-  assert.equal(leaders['Will Vaughan'], 3, JSON.stringify(leaders));
+  assert.equal(leaders['Max Borden'], 4, JSON.stringify(leaders));
+  assert.equal(leaders['Will Vaughan'] || 0, 0, JSON.stringify(leaders));
 
   // Todd hosts every week.
   for (const row of out.rows) {
@@ -371,7 +382,7 @@ test('Rules list uses the team roster only; a non-team person picked from search
     folderId: 'f1',
     folderName: 'Greer 9am & 11am Service',
   };
-  let v = validateRules({ schemaVersion: 1, positions: ['Vocals', 'Drums'], people: rulePeople }, options);
+  let v = validateRules({ schemaVersion: V, positions: ['Vocals', 'Drums'], people: rulePeople }, options);
   assert.equal(v.ok, true, JSON.stringify(v.errors));
   assert.ok(
     v.warnings.some((w) => /Jennifer Davis is not on the team in Planning Center/.test(w)),
@@ -385,7 +396,7 @@ test('Rules list uses the team roster only; a non-team person picked from search
   assert.ok(splitAfter.team.includes('Jennifer Davis'));
   assert.deepEqual(splitAfter.pending, []);
   v = validateRules(
-    { schemaVersion: 1, positions: ['Vocals', 'Drums'], people: rulePeople },
+    { schemaVersion: V, positions: ['Vocals', 'Drums'], people: rulePeople },
     { ...options, rosterNames: teamPeople(rosterAfterSync) }
   );
   assert.equal(v.ok, true, JSON.stringify(v.errors));
@@ -451,4 +462,302 @@ test('AI prompt contains the format, folder, people and current rules', () => {
   assert.match(describeRulesFormat(), /"once_a_month"/);
   assert.match(describeRulesFormat(), /"never_together"/);
   assert.match(describeRulesFormat(), /schemaVersion/);
+  assert.match(describeRulesFormat(), /twice_a_month/);
+  assert.match(describeRulesFormat(), /defaultPosition/);
+  assert.match(describeRulesFormat(), /ignoreOtherAssignments/);
+  assert.match(describeRulesFormat(), /1 to 10/);
+  assert.match(prompt, /defaultPosition/);
+  assert.match(prompt, /ignoreOtherAssignments/);
+  assert.match(prompt, /twice_a_month/);
+  assert.match(prompt, /"schemaVersion": 2/);
+});
+
+test('campus grouping from name prefix, override, and whole-campus toggle', () => {
+  const folders = [
+    { id: '1', name: 'Greer 9am & 11am Service' },
+    { id: '2', name: 'greer Students' },
+    { id: '3', name: 'Pelham Worship' },
+    { id: '4', name: 'Pelham Kids' },
+    { id: '5', name: '9am Service' },
+    { id: '6', name: 'Special Events', campus: 'Pelham' },
+    { id: '7', name: 'Greer Students', campus: 'Greenville' },
+  ];
+  assert.equal(folderCampus({ name: 'Greer Students', campus: 'Greenville' }), 'Greenville');
+  assert.equal(folderCampus({ name: 'Greer Students', campus: '   ' }), 'Greer');
+  assert.equal(folderCampus({ name: '9am Service' }), '9am Service');
+  assert.equal(folderCampus({ name: '' }), 'Other folders');
+  const tree = buildCampusTree(folders);
+  const byName = Object.fromEntries(tree.map((g) => [g.campus, g.folders.map((f) => f.id).sort()]));
+  assert.deepEqual(byName['Greer'], ['1', '2']);
+  assert.deepEqual(byName['Pelham'], ['3', '4', '6']);
+  assert.deepEqual(byName['Greenville'], ['7']);
+  assert.deepEqual(byName['9am Service'], ['5']);
+
+  const pelhamIds = tree.find((g) => g.campus === 'Pelham').folders.map((f) => f.id);
+  assert.equal(campusSelectionState(pelhamIds, []), 'none');
+  assert.equal(campusSelectionState(pelhamIds, ['3']), 'some');
+  assert.equal(campusSelectionState(pelhamIds, ['3', '4']), 'some');
+  assert.equal(campusSelectionState(pelhamIds, ['3', '4', '6']), 'all');
+
+  // One click ticks every folder in the campus and keeps other selections.
+  const ticked = toggleCampusSelection(['1'], pelhamIds, true);
+  assert.deepEqual([...ticked].sort(), ['1', '3', '4', '6']);
+  // One click clears every folder in the campus and keeps other selections.
+  const cleared = toggleCampusSelection(ticked, pelhamIds, false);
+  assert.deepEqual(cleared, ['1']);
+});
+
+test('ignoreOtherAssignments removes conflicts and previous-month workload for matching team or position', () => {
+  assert.equal(matchesIgnoredAssignment(['Cabin'], { teamName: 'Cabin', position: 'Tech' }), true);
+  assert.equal(matchesIgnoredAssignment(['cabin'], { teamName: 'Greer Students Band', position: 'Cabin' }), true);
+  assert.equal(matchesIgnoredAssignment(['Cabin'], { teamName: 'Greer Students Band', position: 'Drums' }), false);
+  assert.equal(matchesIgnoredAssignment([], { teamName: 'Cabin' }), false);
+
+  const folder = { id: 'stu-ignore', name: 'Greer Students' };
+  const roster = [
+    { name: 'Scott Lundin', personId: 's1', positions: ['Bass Guitar'] },
+    { name: 'Alex Smith', personId: 's2', positions: ['Worship Leader'] },
+  ];
+  const makeRules = (ignore) => {
+    const rules = emptyRules(folder, { positions: ['Worship Leader', 'Bass Guitar'] });
+    rules.people['Scott Lundin'] = { frequency: 'every_week' };
+    rules.people['Alex Smith'] = { frequency: 'every_week' };
+    if (ignore) rules.people['Scott Lundin'].ignoreOtherAssignments = ignore;
+    return rules;
+  };
+  const plans = [
+    {
+      id: 'prev',
+      date: '2026-01-25',
+      title: '',
+      times: [{ startsAt: '2026-01-25T14:00:00Z', endsAt: '2026-01-25T15:15:00Z' }],
+      members: [{ name: 'Scott Lundin', personId: 's1', position: 'Cabin', teamName: 'Cabin', status: 'confirmed' }],
+    },
+    {
+      id: 'w1',
+      date: '2026-02-01',
+      title: '',
+      times: [{ startsAt: '2026-02-01T14:00:00Z', endsAt: '2026-02-01T15:15:00Z' }],
+      members: [],
+    },
+  ];
+  const cabinCommitment = {
+    date: '2026-02-01',
+    status: 'confirmed',
+    serviceTypeId: 'other-service',
+    serviceTypeName: 'Greer Men',
+    teamName: 'Cabin',
+    position: 'Cabin',
+    times: [{ startsAt: '2026-02-01T14:00:00Z', endsAt: '2026-02-01T15:15:00Z' }],
+  };
+  const peopleData = { 'Scott Lundin': { commitments: [cabinCommitment] } };
+
+  // Without the rule: Scott's Cabin commitment is a conflict and counts in workload.
+  const before = buildProposal({ month: '2026-02', folder, roster, rules: makeRules(null), plans, peopleData });
+  assert.ok(before.violations.some((v) => /Scott Lundin/.test(v.message || '') && /commitment|conflict/i.test(v.message || '')), JSON.stringify(before.violations, null, 2));
+  assert.equal(before.context.prevWorkload['Scott Lundin'], 1);
+
+  // With ['Cabin']: skipped in availability, no conflict or other commitment shown,
+  // and not counted in previous-month workload for this folder.
+  const after = buildProposal({ month: '2026-02', folder, roster, rules: makeRules(['cabin']), plans, peopleData });
+  const av = after.context.availability['Scott Lundin']['2026-02-01'];
+  assert.deepEqual(av.actualConflicts, []);
+  assert.deepEqual(av.otherCommitments, []);
+  assert.deepEqual(av.potentialConflicts, []);
+  assert.equal(after.context.sourceCounts.planningCenterCommitments, 0);
+  assert.ok(!after.violations.some((v) => /Cabin/.test(v.message || '')), JSON.stringify(after.violations, null, 2));
+  assert.equal(after.context.prevWorkload['Scott Lundin'], 0);
+  assert.ok((after.schedule.w1['Bass Guitar'] || []).includes('Scott Lundin'), 'Scott should fill Bass Guitar');
+
+  // A different assignment is still a conflict.
+  const otherCommit = { ...cabinCommitment, teamName: 'Greer Students Band', position: 'Drums' };
+  const other = buildProposal({
+    month: '2026-02', folder, roster, rules: makeRules(['Cabin']), plans,
+    peopleData: { 'Scott Lundin': { commitments: [otherCommit] } },
+  });
+  assert.equal(other.context.availability['Scott Lundin']['2026-02-01'].actualConflicts.length, 1);
+  assert.ok(other.violations.some((v) => /Scott Lundin/.test(v.message || '') && /commitment|conflict/i.test(v.message || '')));
+  // The live check also skips ignored assignments.
+  const hydrated = hydrateContext(after, after.rules);
+  const checkedIgnored = checkSchedule(after.schedule, hydrated);
+  assert.ok(!checkedIgnored.violations.some((v) => /Cabin/.test(v.message || '')));
+});
+
+test('twice_a_month caps a person at 2 services a month', () => {
+  const folder = { id: 'stu-twice', name: 'Greer Students' };
+  const roster = [
+    { name: 'Sam Jones', personId: 's1', positions: ['Keys'] },
+    { name: 'Pat Kim', personId: 's3', positions: ['Keys'] },
+    { name: 'Alex Smith', personId: 's2', positions: ['Worship Leader'] },
+  ];
+  const rules = emptyRules(folder, { positions: ['Worship Leader', 'Keys'] });
+  rules.people['Sam Jones'] = { frequency: 'twice_a_month' };
+  rules.people['Pat Kim'] = { frequency: 'every_other_week' };
+  rules.people['Alex Smith'] = { frequency: 'every_week' };
+  const dates = ['2026-02-01', '2026-02-08', '2026-02-15', '2026-02-22'];
+  const plans = dates.map((d, i) => ({
+    id: `w${i + 1}`, date: d, title: '',
+    times: [{ startsAt: `${d}T14:00:00Z`, endsAt: `${d}T15:15:00Z` }], members: [],
+  }));
+  const out = buildProposal({ month: '2026-02', folder, roster, rules, plans, peopleData: {} });
+  const served = out.rows.filter((r) => (out.schedule[r.key]['Keys'] || []).includes('Sam Jones'));
+  assert.equal(served.length, 2, `Sam served ${served.length} times`);
+  assert.equal(out.summary.critical, 0, JSON.stringify(out.violations, null, 2));
+  for (const row of out.rows) {
+    assert.ok((out.schedule[row.key]['Keys'] || []).length >= 1, `${row.date} missing Keys`);
+  }
+
+  // Manual edit over the cap is a critical violation.
+  const edited = JSON.parse(JSON.stringify(out.schedule));
+  const extra = out.rows.find((r) => !(out.schedule[r.key]['Keys'] || []).includes('Sam Jones'));
+  edited[extra.key]['Keys'] = ['Sam Jones'];
+  const checked = checkSchedule(edited, hydrateContext(out, out.rules));
+  assert.ok(checked.violations.some((v) => v.severity === 'critical' && v.person === 'Sam Jones' && /at most 2 times/i.test(v.message || '')), JSON.stringify(checked.violations, null, 2));
+
+  assert.equal(validateRules({ schemaVersion: V, positions: ['Keys'], people: { 'Sam Jones': { frequency: 'twice_a_month' } } }, { rosterNames: ['Sam Jones'], allowedPositions: ['Keys'], folderId: folder.id }).ok, true);
+  assert.equal(validateRules({ schemaVersion: V, positions: ['Keys'], people: { 'Sam Jones': { frequency: 'three_a_month' } } }, { rosterNames: ['Sam Jones'], allowedPositions: ['Keys'], folderId: folder.id }).ok, false);
+});
+
+test('defaultPosition strongly prefers that person in that position and flags other positions', () => {
+  const folder = { id: 'stu-default-pos', name: 'Greer Students' };
+  const roster = [
+    { name: 'Alex Smith', personId: 's1', positions: ['Worship Leader', 'Vocals'] },
+    { name: 'Jordan Lee', personId: 's2', positions: ['Vocals'] },
+  ];
+  const rules = emptyRules(folder, { positions: ['Worship Leader', 'Vocals'] });
+  rules.people['Alex Smith'] = { frequency: 'every_week', defaultPosition: 'Worship Leader' };
+  rules.people['Jordan Lee'] = { frequency: 'every_week' };
+  const plans = [{
+    id: 'w1', date: '2026-02-01', title: '',
+    times: [{ startsAt: '2026-02-01T14:00:00Z', endsAt: '2026-02-01T15:15:00Z' }], members: [],
+  }];
+  const out = buildProposal({ month: '2026-02', folder, roster, rules, plans, peopleData: {} });
+  assert.deepEqual(out.schedule.w1['Worship Leader'], ['Alex Smith']);
+  assert.deepEqual(out.schedule.w1['Vocals'], ['Jordan Lee']);
+  assert.equal(out.summary.critical, 0, JSON.stringify(out.violations, null, 2));
+
+  // Manual edit moving Alex off his default position is flagged (soft).
+  const edited = JSON.parse(JSON.stringify(out.schedule));
+  edited.w1['Worship Leader'] = [];
+  edited.w1['Vocals'] = ['Alex Smith', 'Jordan Lee'];
+  const checked = checkSchedule(edited, hydrateContext(out, out.rules));
+  assert.ok(checked.violations.some((v) => v.category === 'Default position' && v.person === 'Alex Smith' && v.severity !== 'critical'), JSON.stringify(checked.violations, null, 2));
+
+  // Validation: known position accepted, unknown rejected.
+  const opts = { rosterNames: ['Alex Smith', 'Jordan Lee'], allowedPositions: ['Worship Leader', 'Vocals'], folderId: folder.id };
+  assert.equal(validateRules({ schemaVersion: V, positions: ['Worship Leader', 'Vocals'], people: { 'Alex Smith': { defaultPosition: 'Worship Leader' } } }, opts).ok, true);
+  const bad = validateRules({ schemaVersion: V, positions: ['Worship Leader', 'Vocals'], people: { 'Alex Smith': { defaultPosition: 'Drums' } } }, opts);
+  assert.equal(bad.ok, false);
+  assert.match(bad.errors.join(' '), /defaultPosition/);
+});
+
+test('replacement monthly limit is editable and blockouts keep the replacement off those dates', () => {
+  const base = greerInput();
+  const withLimit = (limit) => {
+    const rules = JSON.parse(JSON.stringify(base.rules));
+    rules.replacements = rules.replacements.filter((r) => r.for === 'Will Vaughan' && r.by === 'Max Borden');
+    rules.replacements[0].maxPerMonth = limit;
+    return rules;
+  };
+  const leadCount = (out) => out.rows.filter((r) => (out.schedule[r.key]['Worship Leader'] || []).includes('Max Borden')).length;
+
+  const two = buildProposal({ ...base, rules: withLimit(2) });
+  assert.equal(leadCount(two), 2, 'Max should lead 2 services with a 2-service limit');
+  assert.equal(two.summary.critical, 0, JSON.stringify(two.violations, null, 2));
+
+  const five = buildProposal({ ...base, rules: withLimit(5) });
+  assert.equal(leadCount(five), 4, 'Max should lead all 4 services with a 5-service limit');
+  assert.equal(five.summary.critical, 0, JSON.stringify(five.violations, null, 2));
+
+  // Max's Planning Center blockout still keeps him off the blocked date.
+  const blocked = buildProposal({
+    ...base,
+    rules: withLimit(5),
+    peopleData: {
+      'Max Borden': {
+        blockouts: [{
+          start: '2026-01-11T00:00:00Z', end: '2026-01-12T00:00:00Z',
+          reason: 'Out of town', confirmed: true,
+        }],
+      },
+    },
+  });
+  const p2 = blocked.rows.find((r) => r.date === '2026-01-11');
+  assert.ok(!(blocked.schedule[p2.key]['Worship Leader'] || []).includes('Max Borden'), 'Max must not lead on a blocked date');
+  assert.equal(leadCount(blocked), 3, 'Max leads the 3 unblocked services');
+  assert.equal(blocked.summary.critical, 0, JSON.stringify(blocked.violations, null, 2));
+
+  // Validation: limit 1..10 accepted, outside rejected.
+  const folder = { id: 'f1', name: 'Greer Students' };
+  const opts = { rosterNames: ['Alex Smith', 'Sam Jones'], allowedPositions: ['Vocals'], folderId: 'f1' };
+  const mk = (n) => ({ schemaVersion: V, positions: ['Vocals'], replacements: [{ for: 'Alex Smith', by: 'Sam Jones', position: 'Vocals', maxPerMonth: n }] });
+  assert.equal(validateRules(mk(5), opts).ok, true);
+  assert.equal(validateRules(mk(10), opts).ok, true);
+  assert.equal(validateRules(mk(11), opts).ok, false);
+  assert.equal(validateRules(mk(0), opts).ok, false);
+});
+
+test('schemaVersion 2: old files are rejected on import; stored v1 rules migrate cleanly', () => {
+  const folder = { id: 'greer-1', name: 'Greer 9am & 11am Service' };
+  const old = {
+    schemaVersion: 1,
+    folderId: 'greer-1',
+    folderName: folder.name,
+    positions: ['Bass Guitar', 'Drums', 'Keys', 'Vocals', 'Worship Leader', 'Host'],
+    requiredPositions: ['Keys', 'Vocals', 'Worship Leader'],
+    defaults: { frequency: 'once_a_month' },
+    people: {
+      'Will Vaughan': { frequency: 'every_week', priority: true, exemptRest: true, note: 'Default worship leader.' },
+      'Max Borden': { frequency: 'once_a_month', note: 'Leads in place of Will Vaughan once a month when available; otherwise plays keys.' },
+      'Jenn Davis': { frequency: 'no_limit', note: 'Vocals. Never with Chris Davis except last resort.' },
+      'Catherine Peaden': { frequency: 'no_limit', note: 'Vocals. More than two services a month should be avoided.' },
+      'Todd Singletary': { frequency: 'never' },
+    },
+    pairs: [],
+    positionRules: [],
+    replacements: [{ for: 'Will Vaughan', by: 'Max Borden', position: 'Worship Leader', when: 'when_available', maxPerMonth: 1, note: 'old' }],
+    preferences: [],
+  };
+  const names = ['Will Vaughan', 'Max Borden', 'Jenn Davis', 'Catherine Peaden', 'Todd Singletary', 'Scott Lundin'];
+  const opts = { rosterNames: names, allowedPositions: old.positions, folderId: 'greer-1', folderName: folder.name };
+
+  // Old schemaVersion is rejected by the validator.
+  const vOld = validateRules(old, opts);
+  assert.equal(vOld.ok, false);
+  assert.match(vOld.errors.join(' '), /schemaVersion/);
+
+  const migrated = migrateRules(old, folder);
+  assert.equal(migrated.schemaVersion, 2);
+  assert.equal(migrated.people['Jenn Davis'].frequency, 'twice_a_month');
+  assert.equal(migrated.people['Catherine Peaden'].frequency, 'twice_a_month');
+  assert.equal(migrated.people['Catherine Peaden'].note, 'Vocals. Up to twice a month.');
+  assert.equal(migrated.people['Will Vaughan'].defaultPosition, 'Worship Leader');
+  assert.equal(migrated.people['Max Borden'].frequency, 'no_limit');
+  assert.equal(migrated.people['Max Borden'].maxPerMonth, 5);
+  assert.deepEqual(migrated.people['Scott Lundin'].ignoreOtherAssignments, ['Cabin']);
+  assert.equal(migrated.people['Todd Singletary'].frequency, 'never', 'custom values are kept');
+  assert.equal(migrated.replacements[0].maxPerMonth, 5);
+  assert.equal(migrateRules(migrated, folder), migrated, 'migration is idempotent');
+  const vNew = validateRules(migrated, opts);
+  assert.equal(vNew.ok, true, JSON.stringify(vNew.errors));
+
+  // Non-Greer folders only get the version bump.
+  const other = migrateRules({ schemaVersion: 1, people: { 'Alex Smith': { frequency: 'no_limit' } } }, { id: 's', name: 'Greer Students' });
+  assert.equal(other.schemaVersion, 2);
+  assert.equal(other.people['Alex Smith'].frequency, 'no_limit');
+  assert.equal(other.people['Scott Lundin'], undefined);
+
+  // Validation of the new person fields.
+  const pOpts = { rosterNames: ['Alex Smith'], allowedPositions: ['Vocals', 'Keys'], folderId: 'f1' };
+  let v = validateRules({ schemaVersion: V, positions: ['Vocals', 'Keys'], people: { 'Alex Smith': { ignoreOtherAssignments: 'Cabin' } } }, pOpts);
+  assert.equal(v.ok, false);
+  assert.match(v.errors.join(' '), /ignoreOtherAssignments/);
+  v = validateRules({ schemaVersion: V, positions: ['Vocals', 'Keys'], people: { 'Alex Smith': { ignoreOtherAssignments: ['Cabin', 'cabin', '  '] } } }, pOpts);
+  assert.equal(v.ok, false, 'empty text is rejected');
+  v = validateRules({ schemaVersion: V, positions: ['Vocals', 'Keys'], people: { 'Alex Smith': { ignoreOtherAssignments: ['Cabin', 'cabin'] } } }, pOpts);
+  assert.equal(v.ok, true, JSON.stringify(v.errors));
+  assert.deepEqual(v.rules.people['Alex Smith'].ignoreOtherAssignments, ['Cabin']);
+  const changes = diffRules({ schemaVersion: V, people: {} }, { schemaVersion: V, people: { 'Alex Smith': { defaultPosition: 'Keys', ignoreOtherAssignments: ['Cabin'] } } });
+  assert.ok(changes.some((c) => /default position: Keys/.test(c)), changes.join('\n'));
+  assert.ok(changes.some((c) => /ignores other assignments: Cabin/.test(c)), changes.join('\n'));
 });

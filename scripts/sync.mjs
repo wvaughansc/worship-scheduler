@@ -12,7 +12,7 @@ import fs from 'fs';
 import path from 'path';
 import { PcoClient } from './pco.mjs';
 import { buildProposal } from '../engine/engine.js';
-import { greerRulesForFolder, emptyRules } from '../engine/rules.js';
+import { greerRulesForFolder, emptyRules, migrateRules, isGreerAdultFolder } from '../engine/rules.js';
 import {
   defaultPlanMonth,
   parseMonth,
@@ -27,12 +27,6 @@ import {
 function argValue(flag, fallback = '') {
   const i = process.argv.indexOf(flag);
   return i !== -1 && process.argv[i + 1] ? process.argv[i + 1] : fallback;
-}
-
-function isGreerAdult(name) {
-  const n = String(name || '');
-  if (/student|forge|youth|kids|children|middle|high\s*school/i.test(n)) return false;
-  return /greer/i.test(n) && /(9\s*&\s*11|9\s*am|adult|sunday|worship)/i.test(n);
 }
 
 function statusWord(raw) {
@@ -146,7 +140,7 @@ async function main() {
     if (fresh.length) {
       await db.upsert(
         'service_types',
-        fresh.map((t) => ({ id: t.id, name: t.name, enabled: isGreerAdult(t.name), sort: 0 })),
+        fresh.map((t) => ({ id: t.id, name: t.name, enabled: isGreerAdultFolder(t.name), sort: 0 })),
         'id'
       );
     }
@@ -159,7 +153,7 @@ async function main() {
     }
     folders = await db.get('service_types?select=*&order=name.asc');
   } else {
-    folders = pcoTypes.map((t) => ({ ...t, enabled: isGreerAdult(t.name), roster: [], positions: [] }));
+    folders = pcoTypes.map((t) => ({ ...t, enabled: isGreerAdultFolder(t.name), roster: [], positions: [] }));
   }
 
   const targets = folders.filter((f) => {
@@ -227,6 +221,7 @@ async function main() {
         const name = (personId && personNameById.get(personId)) || String(a.name || '').replace(/\s+/g, ' ').trim();
         if (!name) continue;
         const position = String(a.team_position_name || '').replace(/\s+/g, ' ').trim();
+        const teamName = String(a.team_name || '').replace(/\s+/g, ' ').trim();
         if (personId) {
           namesFromPlans.set(personId, name);
           if (position && !/shadow/i.test(position)) {
@@ -239,6 +234,7 @@ async function main() {
           pcoName: a.name || name,
           personId,
           position,
+          teamName,
           status: statusWord(a.status),
           statusRaw: a.status || '',
         });
@@ -296,16 +292,27 @@ async function main() {
       rulesRow = rows[0] || null;
     }
     if (!rulesRow) {
-      const rules = isGreerAdult(folder.name)
+      const rules = isGreerAdultFolder(folder.name)
         ? greerRulesForFolder(folder, positionsFound)
         : emptyRules(folder, { positions: positionsFound });
       rulesRow = { rules, version: 1, updated_at: null };
       if (db) {
         await db.upsert('rules', { folder_id: serviceTypeId, rules, updated_by: 'github-action' }, 'folder_id');
-        console.log(`Seeded ${isGreerAdult(folder.name) ? 'Greer' : 'empty'} rules (version 1).`);
+        console.log(`Seeded ${isGreerAdultFolder(folder.name) ? 'Greer' : 'empty'} rules (version 1).`);
       }
     }
-    const rules = rulesRow.rules;
+    // Upgrade stored rules to the current schema (and, for the Greer folder, apply
+    // the new Greer seed values where the stored value still matches the old seed).
+    let rules = rulesRow.rules;
+    const migrated = migrateRules(rules, folder, { positions: positionsFound });
+    if (JSON.stringify(migrated) !== JSON.stringify(rules)) {
+      rules = migrated;
+      console.log(`Upgraded stored rules from schemaVersion ${rulesRow.rules.schemaVersion} to ${rules.schemaVersion}.`);
+      if (db) {
+        await db.upsert('rules', { folder_id: serviceTypeId, rules, updated_by: 'github-action' }, 'folder_id');
+      }
+      rulesRow = { ...rulesRow, rules, version: (rulesRow.version || 1) + 1 };
+    }
 
     // 6. Blockouts and other-service commitments for everyone with a rule or on the roster.
     const extraRuleNames = Object.keys(rules.people || {});

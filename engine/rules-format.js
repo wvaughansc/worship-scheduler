@@ -2,7 +2,7 @@
 // dropdowns, the history diff and the "Start with AI" prompt all read from here.
 // Change a rule type in this file only.
 
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 
 export const FREQUENCIES = [
   {
@@ -19,6 +19,11 @@ export const FREQUENCIES = [
     value: 'once_a_month',
     label: 'Once a month',
     hint: 'At most one service in the month.',
+  },
+  {
+    value: 'twice_a_month',
+    label: 'Up to twice a month',
+    hint: 'At most two services in the month.',
   },
   {
     value: 'never',
@@ -57,7 +62,7 @@ export const REPLACEMENT_WHEN = [
   {
     value: 'when_available',
     label: 'When available',
-    hint: 'Schedule the replacement in place of the person once a month when they are free.',
+    hint: 'Schedule the replacement in place of the person up to the monthly limit when they are free.',
   },
 ];
 
@@ -89,6 +94,8 @@ export const PERSON_FIELDS = [
   'priority',
   'exemptRest',
   'cannotShareSundayWith',
+  'defaultPosition',
+  'ignoreOtherAssignments',
   'positions',
   'onTeam',
   'note',
@@ -132,8 +139,9 @@ export function describeRulesFormat() {
   lines.push('- "positionRules": array of position rule objects:');
   lines.push('    {"rule": "never_same_sunday", "positions": ["Position A", "Position B"], "note": "optional text"}');
   lines.push('- "replacements": array of replacement rule objects:');
-  lines.push('    {"for": "Person A", "by": "Person B", "position": "Position name", "when": "when_available", "maxPerMonth": 1, "note": "optional text"}');
+  lines.push('    {"for": "Person A", "by": "Person B", "position": "Position name", "when": "when_available", "maxPerMonth": 5, "note": "optional text"}');
   lines.push('    Meaning: schedule "by" in place of "for" in that position, up to maxPerMonth times a month, when "by" is available.');
+  lines.push('    "maxPerMonth" is a whole number from 1 to 10. Example: 5 means "by" can replace "for" up to 5 services a month.');
   lines.push('- "preferences": array of soft position preference objects:');
   lines.push('    {"person": "Person name", "position": "Position name", "preference": "avoid" or "prefer", "note": "optional text"}');
   lines.push('');
@@ -144,6 +152,8 @@ export function describeRulesFormat() {
   lines.push('- "priority": true or false. true means schedule this person first when they are available.');
   lines.push('- "exemptRest": true or false. true means the back-to-back rest rule does not apply to this person.');
   lines.push('- "cannotShareSundayWith": array of person names. This person must never serve in the same service as those people.');
+  lines.push('- "defaultPosition": a position name from this folder. The scheduler strongly prefers this person in that position when they are scheduled, and does not put them in another position unless needed.');
+  lines.push('- "ignoreOtherAssignments": array of text matches such as ["Cabin"]. Each match is checked without case against the team name and position name of the person\'s assignments in other Planning Center services. Matching assignments are skipped in availability and conflict checks, are never shown as conflicts or other commitments, and do not count in previous-month workload. Example: a person with a Cabin team assignment that should not block worship service scheduling has ["Cabin"].');
   lines.push('- "positions": array of position names, or null. Leave null or omit to use the positions this person has on the team in Planning Center. Set it only to override.');
   lines.push('- "onTeam": true or false. Informational only. false means the person is not on the team in Planning Center yet.');
   lines.push('- "note": optional free text. The scheduler ignores this text.');

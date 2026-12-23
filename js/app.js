@@ -25,7 +25,9 @@ import {
   emptyRules,
   validateRules,
   diffRules,
+  migrateRules,
 } from '../engine/rules.js';
+import { buildCampusTree, campusSelectionState, toggleCampusSelection } from '../engine/campus.js';
 import { buildAiPrompt } from '../engine/ai-prompt.js';
 import { teamPeople, splitRulePeople, searchPeople, teamNote } from '../engine/rules-view.js';
 
@@ -140,8 +142,11 @@ function canEdit() {
 function renderHeader() {
   const folders = visibleFolders();
   const sel = $('#folderSelect');
-  sel.innerHTML = folders
-    .map((f) => `<option value="${esc(f.id)}" ${state.folder && f.id === state.folder.id ? 'selected' : ''}>${esc(f.name)}${f.enabled ? '' : ' (not enabled)'}</option>`)
+  const tree = buildCampusTree(folders);
+  sel.innerHTML = tree
+    .map((group) => `<optgroup label="${esc(group.campus)}">${group.folders
+      .map((f) => `<option value="${esc(f.id)}" ${state.folder && f.id === state.folder.id ? 'selected' : ''}>${esc(f.name)}${f.enabled ? '' : ' (not enabled)'}</option>`)
+      .join('')}</optgroup>`)
     .join('');
   $('#monthInput').value = state.month;
   const home = homeFolderId();
@@ -482,7 +487,7 @@ async function loadRules() {
   if (folderRows && folderRows[0]) Object.assign(folder, folderRows[0]);
   await ensurePcoPeople();
   const saved = ruleRows && ruleRows[0] ? ruleRows[0] : null;
-  const base = saved ? clone(saved.rules) : emptyRules(folder, { positions: folder.positions || [] });
+  const base = saved ? clone(migrateRules(saved.rules, folder)) : emptyRules(folder, { positions: folder.positions || [] });
   state.rulesView = {
     savedRow: saved,
     saved: clone(base),
@@ -513,8 +518,11 @@ function personRowHtml(name) {
     .join('');
   const max = rule && rule.maxPerMonth != null ? rule.maxPerMonth : '';
   const maxOptions = ['<option value="">No extra cap</option>']
-    .concat([1, 2, 3, 4].map((n) => `<option value="${n}" ${String(max) === String(n) ? 'selected' : ''}>${n} per month</option>`))
+    .concat([1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => `<option value="${n}" ${String(max) === String(n) ? 'selected' : ''}>${n} per month</option>`))
     .join('');
+  const defaultPos = rule && rule.defaultPosition ? rule.defaultPosition : '';
+  const defaultPosOptions = optionList(positions, defaultPos, 'No default');
+  const ignoreText = rule && Array.isArray(rule.ignoreOtherAssignments) ? rule.ignoreOtherAssignments.join(', ') : '';
   const shareList = others.length
     ? others.map((o) => `<label><input type="checkbox" data-change="share" data-person="${esc(name)}" data-other="${esc(o)}" ${share.includes(o) ? 'checked' : ''} ${dis}> ${esc(o)}</label>`).join('')
     : '<span class="muted small">No other people yet.</span>';
@@ -527,10 +535,12 @@ function personRowHtml(name) {
     <td><select data-change="person-field" data-person="${esc(name)}" data-field="maxPerMonth" ${dis}>${maxOptions}</select></td>
     <td><input type="checkbox" data-change="person-field" data-person="${esc(name)}" data-field="priority" ${rule && rule.priority ? 'checked' : ''} ${dis} aria-label="Schedule first for ${esc(name)}"></td>
     <td><input type="checkbox" data-change="person-field" data-person="${esc(name)}" data-field="exemptRest" ${rule && rule.exemptRest ? 'checked' : ''} ${dis} aria-label="Exempt from rest rules for ${esc(name)}"></td>
+    <td><select data-change="person-field" data-person="${esc(name)}" data-field="defaultPosition" ${dis} aria-label="Default position for ${esc(name)}">${defaultPosOptions}</select></td>
     <td>
       <details class="share"><summary>${share.length ? `${share.length} selected` : 'Choose names'}</summary><div class="share-list">${shareList}</div></details>
       ${share.length ? `<div class="person-pos">${esc(share.join(', '))}</div>` : ''}
     </td>
+    <td><input type="text" class="ignore-input" data-input="person-ignore" data-person="${esc(name)}" value="${esc(ignoreText)}" placeholder="e.g. Cabin" aria-label="Ignore other assignments for ${esc(name)}" ${dis}></td>
     <td><input type="text" class="note-input" data-input="person-note" data-person="${esc(name)}" value="${esc((rule && rule.note) || '')}" placeholder="Optional note (not used by scheduler)" ${dis}></td>
   </tr>`;
 }
@@ -620,12 +630,16 @@ function renderRules() {
     </tr>`)
     .join('');
 
+  const replacementLimitOptions = Array.from({ length: 10 }, (_, i) => ({
+    value: String(i + 1),
+    label: i === 0 ? '1 service a month' : `${i + 1} services a month`,
+  }));
   const replacementRows = (rv.edit.replacements || [])
     .map((r, i) => `<tr>
       <td><select data-change="replacement-field" data-index="${i}" data-field="by" ${dis}>${optionList(names, r.by, 'Replacement')}</select></td>
       <td><select data-change="replacement-field" data-index="${i}" data-field="for" ${dis}>${optionList(names, r.for, 'Replaces')}</select></td>
       <td><select data-change="replacement-field" data-index="${i}" data-field="position" ${dis}>${optionList(positions, r.position, 'Position')}</select></td>
-      <td><select data-change="replacement-field" data-index="${i}" data-field="maxPerMonth" ${dis}>${optionList(['1', '2', '3', '4'], String(r.maxPerMonth || 1))}</select></td>
+      <td><select data-change="replacement-field" data-index="${i}" data-field="maxPerMonth" ${dis} aria-label="Monthly limit">${optionList(replacementLimitOptions, String(r.maxPerMonth || 1))}</select></td>
       <td><select data-change="replacement-field" data-index="${i}" data-field="when" ${dis}>${optionList(REPLACEMENT_WHEN, r.when || 'when_available')}</select></td>
       <td><button class="btn small danger" type="button" data-action="remove-replacement" data-index="${i}" ${dis}>Remove</button></td>
     </tr>`)
@@ -668,12 +682,12 @@ function renderRules() {
 
     <section class="card">
       <h2>People and rules</h2>
-      <p class="hint">Only people on this folder's team in Planning Center are listed. Changes are made with fixed choices only. Notes are for people and are ignored by the scheduler.</p>
+      <p class="hint">Only people on this folder's team in Planning Center are listed. Changes are made with fixed choices only. "Default position" strongly prefers that position for the person. "Ignore other assignments" hides matching team or position names in other services from conflict checks and previous-month workload (for example: Cabin). Notes are for people and are ignored by the scheduler.</p>
       <div class="table-wrap">
         <table class="rules-table">
-          <thead><tr><th>Person</th><th>How often</th><th>Max per month</th><th>Schedule first</th><th>Exempt from rest rules</th><th>Can't share a Sunday with</th><th>Note</th></tr></thead>
+          <thead><tr><th>Person</th><th>How often</th><th>Max per month</th><th>Schedule first</th><th>Exempt from rest rules</th><th>Default position</th><th>Can't share a Sunday with</th><th>Ignore other assignments</th><th>Note</th></tr></thead>
           <tbody>
-            ${team.length ? team.map((name) => personRowHtml(name)).join('') : '<tr><td colspan="7" class="muted">No one is on this folder\'s team in Planning Center yet. Add people to the team in Planning Center, then run the schedule sync.</td></tr>'}
+            ${team.length ? team.map((name) => personRowHtml(name)).join('') : '<tr><td colspan="9" class="muted">No one is on this folder\'s team in Planning Center yet. Add people to the team in Planning Center, then run the schedule sync.</td></tr>'}
           </tbody>
         </table>
       </div>
@@ -701,13 +715,15 @@ function renderRules() {
     </section>
 
     <section class="card">
+      <h2>Replacement rules</h2>
+      <p class="hint">The replacement serves in place of the other person in that position, up to the monthly limit, when available. For example: Max Borden replaces Will Vaughan as Worship Leader, up to 5 services a month.</p>
+      ${replacementRows ? `<div class="table-wrap"><table class="rules-table"><thead><tr><th>Replacement</th><th>Replaces</th><th>Position</th><th>Monthly limit</th><th>When</th><th></th></tr></thead><tbody>${replacementRows}</tbody></table></div>` : '<p class="muted">No replacement rules.</p>'}
+      <div class="toolbar"><button class="btn secondary small" type="button" data-action="add-replacement" ${dis}>Add replacement rule</button></div>
+    </section>
+
+    <section class="card">
       <details>
-        <summary style="cursor:pointer;color:var(--navy);font-weight:600">Advanced: replacement rules and position preferences</summary>
-        <h3>Replacement rules</h3>
-        <p class="hint">For example: Max Borden replaces Will Vaughan as Worship Leader when available, once a month.</p>
-        ${replacementRows ? `<div class="table-wrap"><table class="rules-table"><thead><tr><th>Replacement</th><th>Replaces</th><th>Position</th><th>Max per month</th><th>When</th><th></th></tr></thead><tbody>${replacementRows}</tbody></table></div>` : '<p class="muted">No replacement rules.</p>'}
-        <div class="toolbar"><button class="btn secondary small" type="button" data-action="add-replacement" ${dis}>Add replacement rule</button></div>
-        <h3>Position preferences (soft)</h3>
+        <summary style="cursor:pointer;color:var(--navy);font-weight:600">Advanced: position preferences (soft)</summary>
         <p class="hint">Avoid or prefer a person in a position. These are gentle preferences, not hard rules.</p>
         ${preferenceRows ? `<div class="table-wrap"><table class="rules-table"><thead><tr><th>Person</th><th>Position</th><th>Preference</th><th>Note</th><th></th></tr></thead><tbody>${preferenceRows}</tbody></table></div>` : '<p class="muted">No position preferences.</p>'}
         <div class="toolbar"><button class="btn secondary small" type="button" data-action="add-preference" ${dis}>Add preference</button></div>
@@ -858,41 +874,91 @@ async function loadAccess() {
     state.api.select('service_types', 'select=*&order=name.asc'),
   ]);
   state.allFolders = folderRows || [];
-  state.access = { allow: (allowRows || []).map((r) => ({ ...r, folders: [...(r.folders || [])] })) };
+  state.access = { allow: (allowRows || []).map((r) => ({ ...r, folders: [...(r.folders || [])] })), expanded: new Set() };
+  // Start with every campus that already has ticked folders expanded.
+  for (const group of buildCampusTree(state.allFolders || [])) {
+    for (const row of state.access.allow) {
+      if (campusSelectionState(group.folders.map((f) => f.id), row.folders) !== 'none') {
+        state.access.expanded.add(`${row.email}|${group.key}`);
+      }
+    }
+  }
   renderHeader();
   renderAccess();
+}
+
+function campusTreeHtml(row, folders) {
+  const tree = buildCampusTree(folders);
+  if (!tree.length) return '<span class="muted">No folders yet.</span>';
+  let html = '<div class="campus-tree">';
+  for (const group of tree) {
+    const ids = group.folders.map((f) => f.id);
+    const st = campusSelectionState(ids, row.folders);
+    const openKey = `${row.email}|${group.key}`;
+    const expanded = state.access.expanded.has(openKey);
+    html += `<div class="campus-node" data-campus-node="${esc(openKey)}">
+      <div class="campus-row">
+        <input type="checkbox" data-change="allow-campus" data-email="${esc(row.email)}" data-campus="${esc(group.key)}" ${st === 'all' ? 'checked' : ''} aria-label="All ${esc(group.campus)} folders">
+        <button type="button" class="campus-toggle" data-action="toggle-campus" data-key="${esc(openKey)}" aria-expanded="${expanded ? 'true' : 'false'}" aria-label="Show folders for ${esc(group.campus)}">${expanded ? '▾' : '▸'}</button>
+        <strong>${esc(group.campus)}</strong>
+        <span class="muted small">${ids.length} folder${ids.length === 1 ? '' : 's'}</span>
+      </div>
+      <div class="campus-children${expanded ? '' : ' hidden'}" data-campus-children="${esc(openKey)}">
+        ${group.folders
+          .map((f) => `<label class="checkbox-line"><input type="checkbox" data-change="allow-folder" data-email="${esc(row.email)}" data-folder="${esc(f.id)}" ${row.folders.includes(f.id) ? 'checked' : ''}> ${esc(f.name)}</label>`)
+          .join('')}
+      </div>
+    </div>`;
+  }
+  html += '</div>';
+  return html;
+}
+
+// Campus checkboxes show a partial state when only some folders under the campus are ticked.
+function syncCampusIndeterminate() {
+  if (!state.access) return;
+  const tree = buildCampusTree(state.allFolders || []);
+  $$('input[data-change="allow-campus"]').forEach((el) => {
+    const row = state.access.allow.find((r) => r.email === el.dataset.email);
+    const group = tree.find((g) => g.key === el.dataset.campus);
+    const st = group && row ? campusSelectionState(group.folders.map((f) => f.id), row.folders) : 'none';
+    el.checked = st === 'all';
+    el.indeterminate = st === 'some';
+  });
 }
 
 function renderAccess() {
   const a = state.access;
   if (!a) return;
   const folders = state.allFolders || [];
-  const folderMap = new Map(folders.map((f) => [f.id, f]));
+  const tree = buildCampusTree(folders);
   let html = `<section class="card"><h2>Folders (Planning Center service types)</h2>
-    <p class="hint">Each service type is a schedulable folder. Turned-on folders are built by the monthly GitHub Action and appear in the folder dropdown. The roster and positions are refreshed by the Action.</p>
-    <div class="table-wrap"><table class="plain"><thead><tr><th>On</th><th>Folder</th><th>Service type id</th><th>Positions found</th><th>Roster</th><th>Last synced</th></tr></thead><tbody>`;
-  for (const f of folders) {
-    const synced = f.last_synced_at ? new Date(f.last_synced_at).toLocaleString('en-US', { timeZone: 'America/New_York' }) : '—';
-    html += `<tr>
-      <td><input type="checkbox" data-change="folder-enabled" data-id="${esc(f.id)}" ${f.enabled ? 'checked' : ''} aria-label="Enable ${esc(f.name)}"></td>
-      <td>${esc(f.name)}</td>
-      <td><code>${esc(f.id)}</code></td>
-      <td>${esc((f.positions || []).join(', ') || '—')}</td>
-      <td class="num">${(f.roster || []).length}</td>
-      <td class="small muted">${esc(synced)}</td>
-    </tr>`;
+    <p class="hint">Each service type is a schedulable folder, grouped by campus. Turned-on folders are built by the monthly GitHub Action and appear in the folder dropdown. The roster and positions are refreshed by the Action. The campus comes from the service type name prefix until you set a campus here; that value overrides the name.</p>
+    <div class="table-wrap"><table class="plain"><thead><tr><th>On</th><th>Folder</th><th>Campus</th><th>Service type id</th><th>Positions found</th><th>Roster</th><th>Last synced</th></tr></thead><tbody>`;
+  for (const group of tree) {
+    html += `<tr class="campus-head"><td colspan="7"><strong>${esc(group.campus)}</strong> <span class="muted small">${group.folders.length} folder${group.folders.length === 1 ? '' : 's'}</span></td></tr>`;
+    for (const f of group.folders) {
+      const synced = f.last_synced_at ? new Date(f.last_synced_at).toLocaleString('en-US', { timeZone: 'America/New_York' }) : '—';
+      html += `<tr class="campus-folder">
+        <td><input type="checkbox" data-change="folder-enabled" data-id="${esc(f.id)}" ${f.enabled ? 'checked' : ''} aria-label="Enable ${esc(f.name)}"></td>
+        <td>${esc(f.name)}</td>
+        <td><input type="text" class="campus-input" data-change="folder-campus" data-id="${esc(f.id)}" value="${esc(f.campus || '')}" placeholder="${esc(group.campus)}" aria-label="Campus for ${esc(f.name)}"></td>
+        <td><code>${esc(f.id)}</code></td>
+        <td>${esc((f.positions || []).join(', ') || '—')}</td>
+        <td class="num">${(f.roster || []).length}</td>
+        <td class="small muted">${esc(synced)}</td>
+      </tr>`;
+    }
   }
-  if (!folders.length) html += '<tr><td colspan="6" class="muted">No folders yet. Run the GitHub Action once to pull service types from Planning Center.</td></tr>';
+  if (!folders.length) html += '<tr><td colspan="7" class="muted">No folders yet. Run the GitHub Action once to pull service types from Planning Center.</td></tr>';
   html += '</tbody></table></div></section>';
 
   html += `<section class="card"><h2>Allowlist</h2>
-    <p class="hint">Only these emails can see anything after Google sign-in. Give each leader a home folder (editable if editor) and the folders they may view. Viewers and other folders open read-only.</p>
+    <p class="hint">Only these emails can see anything after Google sign-in. Give each leader a home folder (editable if editor) and the folders they may view. A campus checkbox ticks or clears every folder in that campus. Other folders stay read-only: editors edit their home folder only, and viewers are read-only everywhere.</p>
     <div class="table-wrap"><table><thead><tr><th>Email</th><th>Role</th><th>Admin</th><th>Folders they can see</th><th>Home folder</th><th>Active</th><th></th></tr></thead><tbody>`;
   for (const row of a.allow) {
-    const folderChecks = folders
-      .map((f) => `<label class="checkbox-line" style="white-space:nowrap"><input type="checkbox" data-change="allow-folder" data-email="${esc(row.email)}" data-folder="${esc(f.id)}" ${row.folders.includes(f.id) ? 'checked' : ''}> ${esc(f.name)}</label>`)
-      .join('');
-    const homeOptions = optionList(folders.map((f) => ({ value: f.id, label: f.name })), row.home_folder || '', 'First enabled folder');
+    const homePool = row.folders.length ? folders.filter((f) => row.folders.includes(f.id) || f.id === row.home_folder) : folders;
+    const homeOptions = optionList(homePool.map((f) => ({ value: f.id, label: f.name })), row.home_folder || '', homePool.length ? 'First enabled folder' : 'Tick folders first');
     html += `<tr data-allow-row="${esc(row.email)}">
       <td><strong>${esc(row.email)}</strong></td>
       <td><select data-change="allow-field" data-email="${esc(row.email)}" data-field="role">
@@ -900,7 +966,7 @@ function renderAccess() {
         <option value="viewer" ${row.role === 'viewer' ? 'selected' : ''}>Viewer</option>
       </select></td>
       <td><input type="checkbox" data-change="allow-field" data-email="${esc(row.email)}" data-field="is_admin" ${row.is_admin ? 'checked' : ''}></td>
-      <td>${folderChecks || '<span class="muted">No folders yet.</span>'}</td>
+      <td>${campusTreeHtml(row, folders)}</td>
       <td><select data-change="allow-field" data-email="${esc(row.email)}" data-field="home_folder">${homeOptions}</select></td>
       <td><input type="checkbox" data-change="allow-field" data-email="${esc(row.email)}" data-field="active" ${row.active ? 'checked' : ''}></td>
       <td style="white-space:nowrap">
@@ -917,11 +983,11 @@ function renderAccess() {
       <label class="checkbox-line"><input type="checkbox" id="newAllowAdmin"> Admin</label>
       <button class="btn" type="button" data-action="add-allow">Add to allowlist</button>
     </div>
-    <p class="hint">After adding, tick the folders they can see, choose their home folder and press Save on their row.</p>
+    <p class="hint">After adding, tick the campus or folders they can see, choose their home folder and press Save on their row. Only ticked folders can be the home folder.</p>
   </section>
-  <footer class="page-foot">Admins can see every folder and manage the allowlist. Folders not in a leader's list are hidden from them.</footer>`;
-  void folderMap;
+  <footer class="page-foot">Admins can see every folder and manage the allowlist. Folders not in a leader's list are hidden from them. Only the home folder of an editor is editable; all other folders stay read-only.</footer>`;
   $('#main').innerHTML = html;
+  syncCampusIndeterminate();
 }
 
 // ---------- Event handlers ----------
@@ -1071,7 +1137,7 @@ async function onClick(e) {
       if (!canEdit()) return;
       const entry = state.history.entries.find((x) => String(x.id) === String(el.dataset.id));
       if (!entry) return;
-      const v = validateRules(entry.rules, validationOptions());
+      const v = validateRules(migrateRules(entry.rules, state.folder), validationOptions());
       if (!v.ok) {
         toast('That old version cannot be restored: ' + v.errors[0], 'bad');
         return;
@@ -1083,6 +1149,19 @@ async function onClick(e) {
     }
 
     // Access
+    if (action === 'toggle-campus') {
+      const key = el.dataset.key;
+      const s = state.access.expanded;
+      const willOpen = !s.has(key);
+      if (willOpen) s.add(key);
+      else s.delete(key);
+      const node = el.closest('[data-campus-node]');
+      const children = node ? node.querySelector('[data-campus-children]') : null;
+      if (children) children.classList.toggle('hidden', !willOpen);
+      el.textContent = willOpen ? '▾' : '▸';
+      el.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+      return;
+    }
     if (action === 'save-allow') {
       const row = state.access.allow.find((r) => r.email === el.dataset.email);
       if (!row) return;
@@ -1175,6 +1254,9 @@ async function onChange(e) {
       } else if (field === 'priority' || field === 'exemptRest') {
         if (el.checked) rule[field] = true;
         else delete rule[field];
+      } else if (field === 'defaultPosition') {
+        if (el.value) rule.defaultPosition = el.value;
+        else delete rule.defaultPosition;
       }
       rv.edit.people[name] = rule;
       if (field === 'frequency') renderRules();
@@ -1273,6 +1355,18 @@ async function onChange(e) {
       return;
     }
 
+    if (change === 'folder-campus') {
+      const id = el.dataset.id;
+      const value = el.value.trim();
+      await state.api.update('service_types', `id=eq.${enc(id)}`, { campus: value });
+      const f = state.allFolders.find((x) => x.id === id);
+      if (f) f.campus = value;
+      if (state.folder && state.folder.id === id) state.folder.campus = value;
+      renderAccess();
+      toast(value ? `Campus for ${f ? f.name : 'folder'} set to ${value}.` : `Campus for ${f ? f.name : 'folder'} now comes from its name.`);
+      return;
+    }
+
     if (change === 'allow-field') {
       const row = state.access.allow.find((r) => r.email === el.dataset.email);
       if (!row) return;
@@ -1291,6 +1385,17 @@ async function onChange(e) {
       if (el.checked) set.add(fid);
       else set.delete(fid);
       row.folders = [...set];
+      renderAccess();
+      return;
+    }
+
+    if (change === 'allow-campus') {
+      const row = state.access.allow.find((r) => r.email === el.dataset.email);
+      if (!row) return;
+      const group = buildCampusTree(state.allFolders || []).find((g) => g.key === el.dataset.campus);
+      if (!group) return;
+      row.folders = toggleCampusSelection(row.folders || [], group.folders.map((f) => f.id), el.checked);
+      renderAccess();
       return;
     }
   } catch (err) {
@@ -1304,6 +1409,16 @@ function onInput(e) {
   if (!input) return;
   const rv = state.rulesView;
   if (!rv) return;
+  if (input === 'person-ignore') {
+    const name = el.dataset.person;
+    const rule = rv.edit.people[name] ? { ...rv.edit.people[name] } : {};
+    const list = el.value.split(',').map((s) => s.trim()).filter(Boolean);
+    if (list.length) rule.ignoreOtherAssignments = list;
+    else delete rule.ignoreOtherAssignments;
+    rv.edit.people[name] = rule;
+    updateRulesDirty();
+    return;
+  }
   if (input === 'person-note') {
     const name = el.dataset.person;
     const rule = rv.edit.people[name] ? { ...rv.edit.people[name] } : {};

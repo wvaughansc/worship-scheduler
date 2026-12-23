@@ -171,6 +171,10 @@ function deriveRuleState(rules, people, rosterPositions, rows, prevLastRow) {
       priority: !!pr.priority,
       exemptRest: !!pr.exemptRest,
       cannotShareSundayWith: Array.isArray(pr.cannotShareSundayWith) ? pr.cannotShareSundayWith.slice() : [],
+      defaultPosition: normalizeName(pr.defaultPosition || ''),
+      ignoreOtherAssignments: Array.isArray(pr.ignoreOtherAssignments)
+        ? pr.ignoreOtherAssignments.map((x) => String(x || '').trim()).filter(Boolean)
+        : [],
       note: pr.note || '',
       onTeam: Object.prototype.hasOwnProperty.call(rosterPositions || {}, name),
     };
@@ -225,6 +229,18 @@ function deriveRuleState(rules, people, rosterPositions, rows, prevLastRow) {
     rotation,
     positionRules: (r.positionRules || []).filter((p) => Array.isArray(p.positions) && p.positions.length === 2),
   };
+}
+
+// True when an assignment's team or position name matches one of the person's
+// ignoreOtherAssignments text matches (case-insensitive, partial match allowed).
+export function matchesIgnoredAssignment(patterns, assignment) {
+  const list = (patterns || []).map((p) => String(p || '').trim().toLowerCase()).filter(Boolean);
+  if (!list.length) return false;
+  const a = assignment || {};
+  const names = [a.teamName, a.team_name, a.position, a.teamPositionName, a.team_position_name]
+    .map((s) => String(s || '').trim().toLowerCase())
+    .filter(Boolean);
+  return list.some((p) => names.some((n) => n.includes(p)));
 }
 
 // ---------- Context ----------
@@ -326,6 +342,13 @@ export function buildContext(input) {
     return (rules.positions || []).map(normalizeName).filter(Boolean);
   }
 
+  // Assignments a person ignores (for example a Cabin team assignment) do not
+  // count in previous-month workload for this folder.
+  const ignoreByPerson = {};
+  for (const [rawName, pr] of Object.entries(rules.people || {})) {
+    const patterns = pr && Array.isArray(pr.ignoreOtherAssignments) ? pr.ignoreOtherAssignments : [];
+    if (patterns.length) ignoreByPerson[normalizeName(rawName)] = patterns;
+  }
   const prevWorkload = {};
   const prevPositions = {};
   for (const p of people) {
@@ -336,6 +359,7 @@ export function buildContext(input) {
     for (const m of planMembers(plan)) {
       const name = canonicalPerson(m.name);
       if (!rosterSet.has(name)) continue;
+      if (matchesIgnoredAssignment(ignoreByPerson[name], { teamName: m.teamName, position: m.position })) continue;
       prevWorkload[name] = (prevWorkload[name] || 0) + 1;
       const pos = normalizeName(m.position) || 'Unknown';
       prevPositions[name][pos] = (prevPositions[name][pos] || 0) + 1;
@@ -399,7 +423,6 @@ export function buildContext(input) {
       if (!date) continue;
       const row = rows.find((r) => r.date === date);
       if (!row) continue;
-      sourceCounts.planningCenterCommitments++;
       const info = availability[person][date];
       const commitTimes = (c.times || []).filter((t) => t.startsAt || t.starts_at);
       const rowTimes = (row.times || []).filter((t) => t.startsAt || t.starts_at);
@@ -413,6 +436,10 @@ export function buildContext(input) {
         times: c.times || [],
         date,
       };
+      // ignoreOtherAssignments: skip matching assignments in the availability and
+      // conflict check, and never report them as conflicts or other commitments.
+      if (matchesIgnoredAssignment((derived.personRules[person] || {}).ignoreOtherAssignments, rec)) continue;
+      sourceCounts.planningCenterCommitments++;
       if (overlaps === true) {
         if (rec.status === 'unconfirmed') info.unconfirmedCommitments.push({ ...rec, overlaps: true });
         else info.actualConflicts.push(rec);
@@ -477,9 +504,21 @@ export function hydrateContext(output, rulesOverride) {
   for (const r of c.roster || []) rosterPositions[r.name] = (r.positions || []).slice();
   const people = c.people || [];
   const derived = deriveRuleState(rules, people, rosterPositions, rows, c.prevLastRow || null);
+  // Previous-month workload without assignments the person ignores.
+  const prevWorkload = { ...(c.prevWorkload || {}) };
+  for (const [person, posMap] of Object.entries(c.prevPositions || {})) {
+    const patterns = (derived.personRules[person] || {}).ignoreOtherAssignments || [];
+    if (!patterns.length) continue;
+    let removed = 0;
+    for (const [pos, n] of Object.entries(posMap || {})) {
+      if (matchesIgnoredAssignment(patterns, { position: pos })) removed += n || 0;
+    }
+    if (removed) prevWorkload[person] = Math.max(0, (prevWorkload[person] || 0) - removed);
+  }
   return {
     ...c,
     ...derived,
+    prevWorkload,
     rules,
     rows,
     month: output.month,
@@ -533,6 +572,7 @@ function capFor(ctx, name) {
   if (r.frequency === 'never') return 0;
   if (r.maxPerMonth != null) return r.maxPerMonth;
   if (r.frequency === 'once_a_month') return 1;
+  if (r.frequency === 'twice_a_month') return 2;
   if (r.frequency === 'every_other_week') {
     return ctx.rotation[name] ? ctx.rotation[name].expectedKeys.length : 0;
   }
@@ -585,6 +625,12 @@ function personScore(ctx, state, row, name, position) {
   }
   for (const pref of ctx.rules.preferences || []) {
     if (pref.person === name && pref.position === position) pen += pref.preference === 'avoid' ? 30 : -10;
+  }
+  // defaultPosition: strongly prefer this person in that position, and avoid
+  // putting them in another position unless needed.
+  if (rule.defaultPosition) {
+    if (position === rule.defaultPosition) pen -= 60;
+    else pen += 50;
   }
   return pen + availabilityPenalty(ctx, name, row.date);
 }
@@ -952,6 +998,20 @@ export function checkSchedule(schedule, ctx) {
       if (!ctx.people.includes(person)) continue;
       const a = availFor(ctx, person, row.date);
       const posText = positions.join(', ');
+      const personRule = ctx.personRules[person] || {};
+      const ignorePatterns = personRule.ignoreOtherAssignments || [];
+      const isIgnored = (c) => matchesIgnoredAssignment(ignorePatterns, { teamName: c.teamName, position: c.position });
+      if (personRule.defaultPosition) {
+        const off = positions.filter((p) => p !== personRule.defaultPosition);
+        if (off.length) {
+          add(
+            'attention',
+            'Default position',
+            `${person} usually serves as ${personRule.defaultPosition}, but is scheduled on ${row.label} as ${off.join(', ')}. Review this assignment.`,
+            { row: row.key, date: row.date, person, position: posText }
+          );
+        }
+      }
       for (const b of a.confirmedBlockouts || []) {
         add(
           'attention',
@@ -969,6 +1029,7 @@ export function checkSchedule(schedule, ctx) {
         );
       }
       for (const c of a.actualConflicts || []) {
+        if (isIgnored(c)) continue;
         add(
           'attention',
           'Existing commitment conflict',
@@ -977,6 +1038,7 @@ export function checkSchedule(schedule, ctx) {
         );
       }
       for (const c of a.unconfirmedCommitments || []) {
+        if (isIgnored(c)) continue;
         if (c.overlaps) {
           add(
             'attention',
@@ -994,6 +1056,7 @@ export function checkSchedule(schedule, ctx) {
         }
       }
       for (const c of a.otherCommitments || []) {
+        if (isIgnored(c)) continue;
         add(
           'attention',
           'Same-day commitment (review)',
@@ -1002,6 +1065,7 @@ export function checkSchedule(schedule, ctx) {
         );
       }
       for (const c of a.potentialConflicts || []) {
+        if (isIgnored(c)) continue;
         add(
           'attention',
           'Possible commitment conflict',
@@ -1020,7 +1084,7 @@ export function checkSchedule(schedule, ctx) {
     if (rule.frequency === 'never' && n > 0) {
       add('critical', 'Rule: never', `${person} is scheduled ${n} time${n === 1 ? '' : 's'} in ${ctx.monthLabel}, but the rule says never.`, { person });
     }
-    const explicitCap = rule.maxPerMonth != null ? rule.maxPerMonth : rule.frequency === 'once_a_month' ? 1 : null;
+    const explicitCap = rule.maxPerMonth != null ? rule.maxPerMonth : rule.frequency === 'once_a_month' ? 1 : rule.frequency === 'twice_a_month' ? 2 : null;
     if (explicitCap != null && n > explicitCap) {
       add(
         'critical',
