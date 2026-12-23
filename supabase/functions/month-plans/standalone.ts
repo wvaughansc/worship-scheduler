@@ -23,6 +23,9 @@ function isDeclinedStatus(raw) {
   return s === 'D' || s.startsWith('DECLIN');
 }
 
+// Turn Planning Center team_members rows into the plan members list that
+// schedule_plans stores. skipDeclinedShadow (used by month-plans) leaves out
+// declined people and shadow positions; sync keeps them and the page hides them.
 function mapTeamMembers(rows, personNameById, options = {}) {
   const skipDeclinedShadow = !!options.skipDeclinedShadow;
   const names = personNameById instanceof Map ? personNameById : new Map();
@@ -51,6 +54,7 @@ function mapTeamMembers(rows, personNameById, options = {}) {
   return { members, positionsByPerson };
 }
 
+// One plan record exactly as schedule_plans.plans stores it.
 function buildPlanRecord({ id, date, title, times, memberRows, personNameById, skipDeclinedShadow = false }) {
   const { members, positionsByPerson } = mapTeamMembers(memberRows, personNameById, { skipDeclinedShadow });
   return {
@@ -69,6 +73,7 @@ function plansForMonthRecords(records, month) {
   return (Array.isArray(records) ? records : []).filter((p) => String((p && p.date) || '').startsWith(month));
 }
 
+// Same date conversion as engine/dates.js (America/New_York by default).
 function localDate(iso, timeZone = 'America/New_York') {
   const ms = Date.parse(iso);
   if (!Number.isFinite(ms)) return '';
@@ -83,6 +88,15 @@ function localDate(iso, timeZone = 'America/New_York') {
     return new Date(ms).toISOString().slice(0, 10);
   }
 }
+
+// month-plans Edge Function core (plain JS so Node tests can run it with a
+// mocked fetch). The caller's sign-in token is checked, the allowlist is read
+// with the service role key, the month's Planning Center plans are read
+// read-only, saved to schedule_plans, and returned to the page.
+//
+// Secrets: PCO_CLIENT_ID, PCO_CLIENT_SECRET, SUPABASE_URL,
+// SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY. No secret is ever returned.
+
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -104,6 +118,7 @@ function fail(code, message, status = 200) {
   return json({ ok: false, code, message }, status);
 }
 
+// Read access is enough: active allowlist row, admin or folder in the list.
 function canViewFolder(allow, folderId) {
   if (!allow || !allow.active) return false;
   if (allow.is_admin) return true;
@@ -116,6 +131,7 @@ function base64(text) {
   return Buffer.from(text, 'utf8').toString('base64');
 }
 
+// PCO access token cache, kept for the lifetime of the function instance.
 const tokenCache = new Map();
 
 function resetPcoTokenCache() {
@@ -131,6 +147,10 @@ function pcoTokenUrl(env) {
   return pcoBase(env).replace(/\/services\/v2$/i, '') + '/oauth/token';
 }
 
+// OAuth client credentials flow with the PCO id and secret. The token is
+// cached in function memory. If the token endpoint does not accept the
+// credentials, fall back to Basic auth with the same id and secret (the same
+// header scripts/pco.mjs sends).
 async function pcoAuthHeaders(env, fetchImpl, nowMs) {
   const id = String(env.PCO_CLIENT_ID || '').trim();
   const secret = String(env.PCO_CLIENT_SECRET || '').trim();
@@ -150,6 +170,7 @@ async function pcoAuthHeaders(env, fetchImpl, nowMs) {
       },
       body: 'grant_type=client_credentials',
     });
+    if (!res.ok) console.error('month-plans: PCO token endpoint', res.status);
     if (res.ok) {
       const data = await res.json();
       const token = data && data.access_token;
@@ -200,6 +221,7 @@ function makePco({ env, fetchImpl, now }) {
     const headers = { ...(await authHeaders()), Accept: 'application/json', 'User-Agent': 'worship-scheduler' };
     const res = await fetchImpl(pcoBase(env) + path, { headers });
     if (!res.ok) {
+      console.error('month-plans: PCO request failed', res.status, path);
       const err = new Error(`PCO request failed (${res.status})`);
       err.status = res.status;
       throw err;
@@ -320,6 +342,7 @@ async function handleMonthPlans(req, deps = {}) {
   const token = auth.replace(/^Bearer\s+/i, '').trim();
   if (!token) return fail('unauthorized', 'Please sign in again.', 401);
 
+  // 1. Verify the caller's sign-in token.
   let user = null;
   try {
     const userRes = await fetchImpl(`${supabaseUrl}/auth/v1/user`, {
@@ -338,6 +361,7 @@ async function handleMonthPlans(req, deps = {}) {
     'Content-Type': 'application/json',
   };
 
+  // 2. Check the allowlist (service role, server side only).
   let allow = null;
   try {
     const alRes = await fetchImpl(
@@ -363,6 +387,7 @@ async function handleMonthPlans(req, deps = {}) {
   if (!canViewFolder(allow, folderId)) return fail('forbidden', 'You do not have access to this folder.', 403);
 
   if (!String(env.PCO_CLIENT_ID || '').trim() || !String(env.PCO_CLIENT_SECRET || '').trim()) {
+    console.error('month-plans: PCO secrets missing');
     return fail('not_set_up', NOT_SETUP);
   }
 
@@ -403,10 +428,14 @@ async function handleMonthPlans(req, deps = {}) {
       headers: { ...adminHeaders, Prefer: 'resolution=merge-duplicates,return=minimal' },
       body: JSON.stringify([{ folder_id: folderId, month, plans: monthPlans, synced_at: syncedAt }]),
     });
-    if (!upRes.ok) return fail('failed', FAILED);
+    if (!upRes.ok) {
+      console.error('month-plans: save failed', upRes.status, await upRes.text().catch(() => ''));
+      return fail('failed', FAILED);
+    }
 
     return json({ ok: true, plans: monthPlans, synced_at: syncedAt });
   } catch (e) {
+    console.error('month-plans: failed', e && e.message);
     return fail('failed', FAILED);
   }
 }
