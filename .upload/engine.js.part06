@@ -1,0 +1,151 @@
+  const weekly = workload.filter((w) => w.frequency === 'every_week' && w.proposed > 0);
+  if (weekly.length) {
+    points.push(`Weekly roles: ${weekly.map((w) => `${w.person} (${w.proposed})`).join(', ')}.`);
+  }
+  const room = [...zero, ...once].map((w) => w.person);
+  if (room.length) points.push(`Room to serve more: ${room.join(', ')} ${room.length === 1 ? 'has' : 'have'} 0–1 assignment${room.length === 1 ? '' : 's'} this month.`);
+  const availIssues = attention.filter((v) =>
+    ['Confirmed blockout', 'Unconfirmed blockout', 'Existing commitment conflict', 'Unconfirmed commitment', 'Unconfirmed commitment conflict', 'Possible commitment conflict', 'Same-day commitment (review)'].includes(v.category)
+  );
+  if (availIssues.length) {
+    points.push(`Availability compromises: ${availIssues.length} flagged item${availIssues.length === 1 ? ' involves' : 's involve'} blockouts or other commitments. Review the exceptions above.`);
+  } else {
+    points.push('No availability compromises: no confirmed blockout or actual commitment conflict is being ignored.');
+  }
+  let keptCount = 0;
+  let keptUnconfirmed = 0;
+  for (const row of rows) {
+    const slots = schedule[row.key] || {};
+    const ex = (ctx.existingSlots || {})[row.key] || {};
+    for (const position of ctx.positions) {
+      const exNames = ex[position] || [];
+      for (const name of slotNames(ctx, slots, position)) {
+        if (!exNames.includes(name)) continue;
+        keptCount++;
+        const entry = ((ctx.existing || {})[row.key] || []).find((m) => m.name === name && m.position === position && !m.shadow);
+        if (entry && entry.status === 'unconfirmed') keptUnconfirmed++;
+      }
+    }
+  }
+  if (keptCount) {
+    points.push(`Kept ${keptCount} assignment${keptCount === 1 ? '' : 's'} already in Planning Center and filled the open slots around ${keptCount === 1 ? 'it' : 'them'}.`);
+    if (keptUnconfirmed) points.push(`${keptUnconfirmed} of the kept Planning Center assignment${keptUnconfirmed === 1 ? ' is' : 's are'} still unconfirmed.`);
+  }
+  if (critical.length || attention.length) {
+    points.push(`Before entering the schedule, review the ${critical.length + attention.length} flagged item${critical.length + attention.length === 1 ? '' : 's'} above.${critical.length ? ' Critical items must be fixed first.' : ''}`);
+  } else {
+    points.push('No changes are recommended before entering the schedule in Planning Center.');
+  }
+  points.push('Enter the final schedule in Planning Center by hand. This tool is read-only and never writes to Planning Center.');
+
+  const order = { critical: 0, attention: 1, note: 2 };
+  violations.sort(
+    (a, b) =>
+      order[a.severity] - order[b.severity] ||
+      String(a.date || '').localeCompare(String(b.date || '')) ||
+      String(a.person || '').localeCompare(String(b.person || '')) ||
+      String(a.message).localeCompare(String(b.message))
+  );
+
+  return {
+    violations,
+    workload,
+    recommendation: { balanced: !heavy.length && !critical.length, points },
+    summary: {
+      critical: critical.length,
+      attention: attention.length,
+      notes: violations.filter((v) => v.severity === 'note').length,
+    },
+  };
+}
+
+// ---------- Full proposal ----------
+
+function serializeContext(ctx) {
+  return {
+    roster: ctx.roster,
+    people: ctx.people,
+    rosterNames: ctx.rosterNames,
+    prevWorkload: ctx.prevWorkload,
+    prevPositions: ctx.prevPositions,
+    prevLastRow: ctx.prevLastRow,
+    nextFirstRow: ctx.nextFirstRow,
+    availability: ctx.availability,
+    existing: ctx.existing,
+    existingSlots: ctx.existingSlots,
+    sourceCounts: ctx.sourceCounts,
+    notes: ctx.notes,
+    rules: ctx.rules,
+  };
+}
+
+export function buildProposal(input) {
+  const ctx = buildContext(input);
+  const generatedAt = new Date().toISOString();
+  const base = {
+    generatedAt,
+    month: ctx.month,
+    monthLabel: ctx.monthLabel,
+    prevMonth: ctx.prevMonth,
+    prevMonthLabel: ctx.prevMonthLabel,
+    nextMonth: ctx.nextMonth,
+    nextMonthLabel: ctx.nextMonthLabel,
+    folder: ctx.folder,
+    rules: ctx.rules,
+    rulesUpdatedAt: input.rulesUpdatedAt || null,
+    rulesVersion: input.rulesVersion || null,
+  };
+  if (!ctx.rows.length) {
+    return {
+      ...base,
+      emptyReason: 'no_plans',
+      rows: [],
+      schedule: {},
+      workload: [],
+      violations: [],
+      summary: { critical: 0, attention: 0, notes: 0 },
+      recommendation: {
+        balanced: true,
+        points: [
+          `Planning Center has no plans in ${ctx.folder.name || 'this folder'} for ${ctx.monthLabel}.`,
+          'Create the plans in Planning Center first. Then run this folder again to build a proposal.',
+        ],
+      },
+      solverPenalty: 0,
+      context: serializeContext(ctx),
+    };
+  }
+  const solved = solveSchedule(ctx);
+  const checked = checkSchedule(solved.schedule, ctx);
+  return {
+    ...base,
+    rows: ctx.rows,
+    positions: ctx.positions,
+    requiredPositions: ctx.requiredPositions,
+    slotsPerPosition: ctx.slotsPerPosition,
+    schedule: solved.schedule,
+    workload: checked.workload,
+    violations: checked.violations,
+    recommendation: checked.recommendation,
+    summary: checked.summary,
+    solverPenalty: solved.penalty,
+    context: serializeContext(ctx),
+  };
+}
+
+// Copy-ready text table of the current schedule.
+export function scheduleToText(output, schedule) {
+  const rows = output.rows || [];
+  if (!rows.length) return '';
+  const header = ['Position', ...rows.map((r) => `${r.date} ${r.title || ''}`.trim())];
+  const lines = [header.join('\t')];
+  for (const pos of output.positions || (output.context && output.context.rules && output.context.rules.positions) || []) {
+    const cells = rows.map((r) => {
+      const slots = schedule[r.key] || {};
+      const names = slots[pos] || [];
+      return names.length ? names.join(' & ') : '—';
+    });
+    lines.push([pos, ...cells].join('\t'));
+  }
+  return lines.join('\n');
+}
