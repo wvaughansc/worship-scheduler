@@ -1,0 +1,258 @@
+// Scheduling engine for one folder (Planning Center service type) and one month.
+// It is data-driven: all people, positions, caps and rules come from the folder's
+// rules file and the Planning Center roster. It never calls Planning Center and
+// never writes anywhere; it only builds and checks a proposal.
+
+import {
+  pad2,
+  parseMonth,
+  monthLabel,
+  addDays,
+  diffDays,
+  prevMonth,
+  nextMonth,
+  localDate,
+  localTime,
+  dayWindow,
+  dateParts,
+  monthRange,
+} from './dates.js';
+import { matchName, normalizeName } from './rules.js';
+
+const TZ = 'America/New_York';
+
+export function isShadowPosition(position) {
+  return /shadow/i.test(String(position || ''));
+}
+
+export function isDeclined(status) {
+  const s = String(status || '').trim().toUpperCase();
+  return s === 'D' || s.startsWith('DECLIN');
+}
+
+export function statusWord(status) {
+  const s = String(status || '').trim().toUpperCase();
+  if (s === 'C' || s.startsWith('CONFIRM')) return 'confirmed';
+  if (s === 'U' || s.startsWith('UNCONFIRM') || s.startsWith('PEND')) return 'unconfirmed';
+  if (s === 'D' || s.startsWith('DECLIN')) return 'declined';
+  return '';
+}
+
+// ---------- Blockouts ----------
+
+function blockoutList(rawList) {
+  return (rawList || []).map((b) => ({
+    start: b.start || b.starts_at || b.startsAt,
+    end: b.end || b.ends_at || b.endsAt || b.start || b.starts_at || b.startsAt,
+    reason: b.reason || b.description || '',
+    description: b.description || '',
+    repeat_frequency: b.repeat_frequency || b.repeatFrequency || 'no_repeat',
+    repeat_interval: b.repeat_interval || b.repeatInterval,
+    repeat_period: b.repeat_period || b.repeatPeriod,
+    repeat_until: b.repeat_until || b.repeatUntil,
+    confirmed: b.confirmed !== false,
+  }));
+}
+
+// Turn blockout records (including recurring ones) into concrete occurrences.
+export function expandBlockouts(rawList, rangeStart, rangeEnd) {
+  const out = [];
+  const rs = Date.parse(rangeStart + 'T00:00:00Z') - 86400000;
+  const re = Date.parse(addDays(rangeEnd, 1) + 'T00:00:00Z') + 86400000;
+  for (const b of blockoutList(rawList)) {
+    const startMs = Date.parse(b.start);
+    const endMs = Date.parse(b.end);
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) continue;
+    const dur = Math.max(0, endMs - startMs);
+    const freq = String(b.repeat_frequency || 'no_repeat').toLowerCase();
+    const interval = parseInt(b.repeat_interval, 10);
+    const period = String(b.repeat_period || '').toLowerCase();
+    const untilMs = b.repeat_until ? Date.parse(b.repeat_until) : NaN;
+    const recurring = freq && freq !== 'no_repeat' && freq !== 'none' && Number.isFinite(interval) && interval > 0;
+    const push = (s, e) => {
+      if (e >= rs && s < re) {
+        out.push({
+          startMs: s,
+          endMs: e,
+          start: new Date(s).toISOString(),
+          end: new Date(e).toISOString(),
+          reason: b.reason || '',
+          description: b.description || '',
+          confirmed: b.confirmed,
+        });
+      }
+    };
+    if (!recurring) {
+      push(startMs, endMs);
+      continue;
+    }
+    let unit = period;
+    if (!unit) {
+      if (freq.includes('week')) unit = 'week';
+      else if (freq.includes('day')) unit = 'day';
+      else if (freq.includes('month')) unit = 'month';
+      else if (freq.includes('year')) unit = 'year';
+    }
+    if (!unit) {
+      push(startMs, endMs);
+      continue;
+    }
+    let cur = startMs;
+    for (let guard = 0; guard < 1500 && cur < re; guard++) {
+      if (Number.isFinite(untilMs) && cur > untilMs) break;
+      push(cur, cur + dur);
+      const d = new Date(cur);
+      if (unit.startsWith('day')) d.setUTCDate(d.getUTCDate() + interval);
+      else if (unit.startsWith('week')) d.setUTCDate(d.getUTCDate() + 7 * interval);
+      else if (unit.startsWith('month')) d.setUTCMonth(d.getUTCMonth() + interval);
+      else if (unit.startsWith('year')) d.setUTCFullYear(d.getUTCFullYear() + interval);
+      else break;
+      const next = d.getTime();
+      if (!(next > cur)) break;
+      cur = next;
+    }
+  }
+  return out;
+}
+
+function blockoutCoversDate(occ, date) {
+  const w = dayWindow(date, TZ);
+  return occ.startMs < w.end && occ.endMs > w.start;
+}
+
+function planTimesOverlap(aTimes, bTimes) {
+  for (const a of aTimes || []) {
+    const as = Date.parse(a.startsAt || a.starts_at);
+    const ae = Date.parse(a.endsAt || a.ends_at || a.startsAt || a.starts_at);
+    if (!Number.isFinite(as) || !Number.isFinite(ae)) continue;
+    for (const b of bTimes || []) {
+      const bs = Date.parse(b.startsAt || b.starts_at || b.start || '');
+      const be = Date.parse(b.endsAt || b.ends_at || b.end || b.startsAt || b.starts_at || b.start || '');
+      if (!Number.isFinite(bs) || !Number.isFinite(be)) continue;
+      if (as < be && ae > bs) return true;
+    }
+  }
+  return false;
+}
+
+export function emptyDayInfo() {
+  return {
+    confirmedBlockouts: [],
+    unconfirmedBlockouts: [],
+    actualConflicts: [],
+    potentialConflicts: [],
+    unconfirmedCommitments: [],
+    otherCommitments: [],
+  };
+}
+
+// ---------- Rule state ----------
+
+function deriveRuleState(rules, people, rosterPositions, rows, prevLastRow) {
+  const r = rules || {};
+  const positions = (r.positions || []).map(normalizeName).filter(Boolean);
+  const requiredPositions = (r.requiredPositions || positions).filter((p) => positions.includes(p));
+  const slotsPerPosition = {};
+  for (const [pos, n] of Object.entries(r.slotsPerPosition || {})) {
+    if (positions.includes(pos) && Number.isInteger(n) && n > 1) slotsPerPosition[pos] = n;
+  }
+  const defaults = {
+    frequency: (r.defaults && r.defaults.frequency) || 'once_a_month',
+    noBackToBack: !(r.defaults && r.defaults.noBackToBack === false),
+  };
+  const rawPeople = r.people || {};
+  const personRules = {};
+  const personPositions = {};
+  for (const name of people) {
+    const pr = rawPeople[name] || {};
+    personRules[name] = {
+      frequency: pr.frequency || defaults.frequency,
+      maxPerMonth: pr.maxPerMonth != null ? pr.maxPerMonth : null,
+      priority: !!pr.priority,
+      exemptRest: !!pr.exemptRest,
+      cannotShareSundayWith: Array.isArray(pr.cannotShareSundayWith) ? pr.cannotShareSundayWith.slice() : [],
+      note: pr.note || '',
+      onTeam: pr.onTeam !== false,
+    };
+    const fromRule = Array.isArray(pr.positions) && pr.positions.length ? pr.positions : null;
+    const fromRoster = rosterPositions[name] || [];
+    personPositions[name] = (fromRule || fromRoster).filter((p) => positions.includes(p));
+  }
+
+  // Hard pair rules: pair never_together plus each person's cannotShareSundayWith.
+  const hardPairs = [];
+  const hardPairSeen = new Set();
+  const addHard = (a, b, note) => {
+    if (!a || !b || a === b) return;
+    const key = [a, b].sort().join('|');
+    if (hardPairSeen.has(key)) return;
+    hardPairSeen.add(key);
+    hardPairs.push({ a, b, note: note || '' });
+  };
+  for (const pair of r.pairs || []) {
+    if (pair.rule === 'never_together' && Array.isArray(pair.people) && pair.people.length === 2) {
+      addHard(pair.people[0], pair.people[1], pair.note);
+    }
+  }
+  for (const name of people) {
+    for (const other of personRules[name].cannotShareSundayWith) addHard(name, other, '');
+  }
+  const lastResortPairs = (r.pairs || [])
+    .filter((p) => p.rule === 'last_resort' && Array.isArray(p.people) && p.people.length === 2)
+    .map((p) => ({ a: p.people[0], b: p.people[1], note: p.note || '' }));
+
+  // Every-other-week rotation: anchors on the last service of the previous month.
+  const rotation = {};
+  const firstDate = rows.length ? rows[0].date : null;
+  for (const name of people) {
+    if (personRules[name].frequency !== 'every_other_week') continue;
+    const servedPrevLast =
+      !!prevLastRow && firstDate && diffDays(prevLastRow.date, firstDate) <= 7 && (prevLastRow.people || []).includes(name);
+    const parity = servedPrevLast ? 1 : 0;
+    const expectedKeys = rows.filter((_, i) => i % 2 === parity).map((row) => row.key);
+    rotation[name] = { parity, expectedKeys, expectedDates: rows.filter((_, i) => i % 2 === parity).map((row) => row.date) };
+  }
+
+  return {
+    positions,
+    requiredPositions,
+    slotsPerPosition,
+    defaults,
+    personRules,
+    personPositions,
+    hardPairs,
+    lastResortPairs,
+    rotation,
+    positionRules: (r.positionRules || []).filter((p) => Array.isArray(p.positions) && p.positions.length === 2),
+  };
+}
+
+// ---------- Context ----------
+
+function planMembers(plan) {
+  return (plan.members || []).filter((m) => !isDeclined(m.status) && !isShadowPosition(m.position));
+}
+
+export function buildContext(input) {
+  const folder = input.folder || { id: '', name: '' };
+  const month = input.month;
+  parseMonth(month);
+  const rules = input.rules || {};
+  const plans = Array.isArray(input.plans) ? input.plans : [];
+  const roster = (input.roster || []).map((r) => ({
+    name: normalizeName(r.name),
+    personId: r.personId != null ? String(r.personId) : '',
+    positions: (r.positions || []).map(normalizeName).filter(Boolean),
+  }));
+  const peopleData = input.peopleData || {};
+
+  const prev = prevMonth(month);
+  const next = nextMonth(month);
+  const prevRange = monthRange(prev);
+  const targetRange = monthRange(month);
+
+  const rosterByName = {};
+  for (const r of roster) if (r.name) rosterByName[r.name] = r;
+  const rosterPositions = {};
+  for (const r of roster) rosterPositions[r.name] = r.positions.slice();
+
