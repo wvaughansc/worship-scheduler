@@ -4,6 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Grace Church Worship Scheduler</title>
+<link rel="icon" type="image/svg+xml" href="favicon.svg">
 <link rel="stylesheet" href="assets/app.css">
 </head>
 <body>
@@ -15,9 +16,12 @@
 <div id="app" class="hidden">
   <header class="topbar">
     <div class="topbar-row">
-      <div class="brand">
-        <div class="brand-name">Grace Church Worship Scheduler</div>
-        <div class="brand-sub" id="userLine"></div>
+      <div class="brand" style="display:flex;align-items:center;gap:10px;">
+        <img src="assets/icon.svg" alt="" width="36" height="36" style="width:36px;height:36px;border-radius:9px;flex:0 0 auto;">
+        <div>
+          <div class="brand-name">Grace Church Worship Scheduler</div>
+          <div class="brand-sub" id="userLine"></div>
+        </div>
       </div>
       <div class="pickers">
         <label class="picker"><span>Folder</span><select id="folderSelect" aria-label="Folder"></select></label>
