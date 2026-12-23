@@ -1,0 +1,108 @@
+    .map((p, i) => `<tr>
+      <td><select data-change="position-rule-field" data-index="${i}" data-field="pa" ${dis}>${optionList(positions, p.positions && p.positions[0], 'Choose position')}</select></td>
+      <td><select data-change="position-rule-field" data-index="${i}" data-field="pb" ${dis}>${optionList(positions, p.positions && p.positions[1], 'Choose position')}</select></td>
+      <td><select data-change="position-rule-field" data-index="${i}" data-field="rule" ${dis}>${optionList(POSITION_RULES, p.rule)}</select></td>
+      <td><input type="text" class="note-input" data-input="position-rule-note" data-index="${i}" value="${esc(p.note || '')}" placeholder="Optional note" ${dis}></td>
+      <td><button class="btn small danger" type="button" data-action="remove-position-rule" data-index="${i}" ${dis}>Remove</button></td>
+    </tr>`)
+    .join('');
+
+  const replacementRows = (rv.edit.replacements || [])
+    .map((r, i) => `<tr>
+      <td><select data-change="replacement-field" data-index="${i}" data-field="by" ${dis}>${optionList(names, r.by, 'Replacement')}</select></td>
+      <td><select data-change="replacement-field" data-index="${i}" data-field="for" ${dis}>${optionList(names, r.for, 'Replaces')}</select></td>
+      <td><select data-change="replacement-field" data-index="${i}" data-field="position" ${dis}>${optionList(positions, r.position, 'Position')}</select></td>
+      <td><select data-change="replacement-field" data-index="${i}" data-field="maxPerMonth" ${dis}>${optionList(['1', '2', '3', '4'], String(r.maxPerMonth || 1))}</select></td>
+      <td><select data-change="replacement-field" data-index="${i}" data-field="when" ${dis}>${optionList(REPLACEMENT_WHEN, r.when || 'when_available')}</select></td>
+      <td><button class="btn small danger" type="button" data-action="remove-replacement" data-index="${i}" ${dis}>Remove</button></td>
+    </tr>`)
+    .join('');
+
+  const preferenceRows = (rv.edit.preferences || [])
+    .map((p, i) => `<tr>
+      <td><select data-change="preference-field" data-index="${i}" data-field="person" ${dis}>${optionList(names, p.person, 'Person')}</select></td>
+      <td><select data-change="preference-field" data-index="${i}" data-field="position" ${dis}>${optionList(positions, p.position, 'Position')}</select></td>
+      <td><select data-change="preference-field" data-index="${i}" data-field="preference" ${dis}>${optionList(PREFERENCE_CHOICES, p.preference)}</select></td>
+      <td><input type="text" class="note-input" data-input="preference-note" data-index="${i}" value="${esc(p.note || '')}" placeholder="Optional note" ${dis}></td>
+      <td><button class="btn small danger" type="button" data-action="remove-preference" data-index="${i}" ${dis}>Remove</button></td>
+    </tr>`)
+    .join('');
+
+  const defaults = rv.edit.defaults || { frequency: DEFAULT_FREQUENCY, noBackToBack: true };
+
+  let html = readOnlyBanner();
+  html += `
+    <section class="card">
+      <h2>Rules for ${esc(folder.name)}</h2>
+      <p class="hint">Rules belong to this folder only. Students, Forge and other folders have their own separate rules. The scheduler never counts service in other folders. ${rv.savedRow ? `Current version ${rv.savedRow.version}${rv.savedRow.updated_by ? `, last changed by ${esc(rv.savedRow.updated_by)}` : ''}.` : 'No saved rules yet; the defaults below apply until you save.'}</p>
+      <div class="toolbar">
+        ${editable ? `<button class="btn" type="button" data-action="save-rules">Save rules</button>` : ''}
+        <button class="btn secondary" type="button" data-action="start-ai">Start with AI</button>
+        <span class="hint" id="rulesDirty" style="margin:0">${dirty ? 'Unsaved changes' : 'No unsaved changes'}</span>
+      </div>
+      ${rv.errors && rv.errors.length ? `<div class="banner bad"><strong>Rules were not saved. Fix these items:</strong><ul class="error-list">${rv.errors.map((e) => `<li>${esc(e)}</li>`).join('')}</ul></div>` : ''}
+      ${rv.promptText ? `<details ${rv.promptCopied ? '' : 'open'} style="margin-top:8px"><summary style="cursor:pointer;color:var(--navy);font-weight:600">AI prompt and current rules file ${rv.promptCopied ? '(copied to clipboard)' : '(copy the text below)'}</summary><textarea class="copy-area mono" id="promptArea" readonly style="margin-top:8px">${esc(rv.promptText)}</textarea></details>` : ''}
+    </section>
+
+    <section class="card">
+      <h2>App-wide default rule</h2>
+      <p class="hint">This applies to everyone in this folder who has no personal rule below. "Once a month" is the default for a new folder.</p>
+      <div class="toolbar">
+        <label class="checkbox-line">Default: <select data-change="default-rule" data-field="frequency" ${dis}>${optionList(FREQUENCIES, defaults.frequency || DEFAULT_FREQUENCY)}</select></label>
+        <label class="checkbox-line"><input type="checkbox" data-change="default-rule" data-field="noBackToBack" ${defaults.noBackToBack !== false ? 'checked' : ''} ${dis}> No back-to-back services (7 days apart or less)</label>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>People and rules</h2>
+      <p class="hint">Everyone on this folder's team in Planning Center is listed. Changes are made with fixed choices only. Notes are for people and are ignored by the scheduler.</p>
+      <div class="table-wrap">
+        <table class="rules-table">
+          <thead><tr><th>Person</th><th>How often</th><th>Max per month</th><th>Schedule first</th><th>Exempt from rest rules</th><th>Can't share a Sunday with</th><th>Note</th></tr></thead>
+          <tbody>
+            ${roster.map((r) => personRowHtml(r.name)).join('')}
+            ${extraPeople.map((n) => personRowHtml(n)).join('')}
+          </tbody>
+        </table>
+      </div>
+      <h3>Add a person from Planning Center</h3>
+      <p class="hint">Search the team and everyone else in Planning Center. A person who is not on this team can get a rule now, but they must be added to the team in Planning Center before the scheduler can place them.</p>
+      <div class="search-box">
+        <input type="text" id="personSearch" data-input="person-search" value="${esc(rv.searchQuery)}" placeholder="Search Planning Center people by name" ${dis}>
+      </div>
+      <div id="personSearchResults">${searchResultsHtml()}</div>
+    </section>
+
+    <section class="card">
+      <h2>Pair rules</h2>
+      <p class="hint">Two people who should not serve in the same service.</p>
+      ${pairRows ? `<div class="table-wrap"><table class="rules-table"><thead><tr><th>Person</th><th>Person</th><th>Rule</th><th>Note</th><th></th></tr></thead><tbody>${pairRows}</tbody></table></div>` : '<p class="muted">No pair rules yet.</p>'}
+      <div class="toolbar"><button class="btn secondary small" type="button" data-action="add-pair" ${dis}>Add pair rule</button></div>
+    </section>
+
+    <section class="card">
+      <h2>Position rules</h2>
+      <p class="hint">Positions that should not both be filled in the same service.</p>
+      ${posRuleRows ? `<div class="table-wrap"><table class="rules-table"><thead><tr><th>Position</th><th>Position</th><th>Rule</th><th>Note</th><th></th></tr></thead><tbody>${posRuleRows}</tbody></table></div>` : '<p class="muted">No position rules yet.</p>'}
+      <div class="toolbar"><button class="btn secondary small" type="button" data-action="add-position-rule" ${dis}>Add position rule</button></div>
+    </section>
+
+    <section class="card">
+      <details>
+        <summary style="cursor:pointer;color:var(--navy);font-weight:600">Advanced: replacement rules and position preferences</summary>
+        <h3>Replacement rules</h3>
+        <p class="hint">For example: Max Borden replaces Will Vaughan as Worship Leader when available, once a month.</p>
+        ${replacementRows ? `<div class="table-wrap"><table class="rules-table"><thead><tr><th>Replacement</th><th>Replaces</th><th>Position</th><th>Max per month</th><th>When</th><th></th></tr></thead><tbody>${replacementRows}</tbody></table></div>` : '<p class="muted">No replacement rules.</p>'}
+        <div class="toolbar"><button class="btn secondary small" type="button" data-action="add-replacement" ${dis}>Add replacement rule</button></div>
+        <h3>Position preferences (soft)</h3>
+        <p class="hint">Avoid or prefer a person in a position. These are gentle preferences, not hard rules.</p>
+        ${preferenceRows ? `<div class="table-wrap"><table class="rules-table"><thead><tr><th>Person</th><th>Position</th><th>Preference</th><th>Note</th><th></th></tr></thead><tbody>${preferenceRows}</tbody></table></div>` : '<p class="muted">No position preferences.</p>'}
+        <div class="toolbar"><button class="btn secondary small" type="button" data-action="add-preference" ${dis}>Add preference</button></div>
+      </details>
+    </section>
+
+    <section class="card">
+      <details class="import-box" ${rv.importResult ? 'open' : ''}>
+        <summary style="cursor:pointer;color:var(--navy);font-weight:600">Import rules</summary>
+        <p class="hint" style="margin-top:8px">Paste a rules file from an AI (or upload a .json file). The app checks every field, shows what changed, rejects anything it does not recognize, and saves only after you confirm.</p>
+        <input type="file" accept=".json,application/json" data-change="import-file" ${dis}>
