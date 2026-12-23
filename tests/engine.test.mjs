@@ -17,6 +17,7 @@ import {
 import { buildAiPrompt } from '../engine/ai-prompt.js';
 import { describeRulesFormat } from '../engine/rules-format.js';
 import { diffDays, addDays, monthLabel, defaultPlanMonth } from '../engine/dates.js';
+import { teamPeople, splitRulePeople, searchPeople, teamNote } from '../engine/rules-view.js';
 
 const GREER_ROSTER_MAP = {
   'Bass Guitar': ['Tony White', 'Scott Lundin', 'Garrett DuBose', 'Camden Cunningham'],
@@ -317,6 +318,119 @@ test('another folder (Students) uses its own rules, positions and midweek plans'
   // Two services 4 days apart: Alex (every week) is fine; others (default once a month) cannot serve both.
   const rileyRows = out.rows.filter((r) => (out.schedule[r.key].Drums || []).includes('Riley Cole'));
   assert.ok(rileyRows.length <= 1, 'once-a-month default caps Riley at one service');
+});
+
+test('Rules list uses the team roster only; a non-team person picked from search is flagged and waits for re-sync', () => {
+  const roster = [
+    { name: 'Jenn Davis', personId: 'p1', positions: ['Vocals'] },
+    { name: 'Chris Davis', personId: 'p2', positions: ['Drums'] },
+    { name: 'Jenn Davis', personId: 'p3', positions: ['Vocals'] }, // same name on a second record: listed once
+  ];
+  const pcoPeople = [
+    { id: 'p1', full_name: 'Jenn Davis' },
+    { id: 'p2', full_name: 'Chris Davis' },
+    { id: 'p3', full_name: 'Jenn Davis' },
+    { id: 'p4', full_name: 'Jennifer Davis' },
+    { id: 'p5', full_name: 'Christoper Davis' },
+  ];
+
+  // The list is built from the team roster only.
+  assert.deepEqual(teamPeople(roster), ['Jenn Davis', 'Chris Davis']);
+
+  // Rules people who are not on the team are flagged as pending, not listed as rows.
+  const pickedRules = {
+    'Jenn Davis': { frequency: 'no_limit' },
+    'Jennifer Davis': { onTeam: false },
+    'Christoper Davis': { onTeam: false },
+  };
+  const split = splitRulePeople(pickedRules, roster);
+  assert.deepEqual(split.team, ['Jenn Davis', 'Chris Davis']);
+  assert.deepEqual(split.pending, ['Jennifer Davis', 'Christoper Davis']);
+
+  // Search shows team matches from the roster and outside matches from pco_people.
+  const found = searchPeople({ roster, pcoPeople, query: 'davis', rulePeople: { 'Jenn Davis': {} } });
+  assert.deepEqual(found.team, ['Jenn Davis', 'Chris Davis']);
+  assert.deepEqual(found.outside, ['Jennifer Davis', 'Christoper Davis']);
+
+  // Leader picks "Jennifer Davis" from search: a pending rule is kept, the search
+  // no longer offers her, and the note flags her as not on the team.
+  const rulePeople = { 'Jenn Davis': { frequency: 'no_limit' }, 'Jennifer Davis': { onTeam: false } };
+  const afterPick = searchPeople({ roster, pcoPeople, query: 'jennifer', rulePeople });
+  assert.deepEqual(afterPick.team, []);
+  assert.deepEqual(afterPick.outside, []);
+  assert.deepEqual(splitRulePeople(rulePeople, roster).pending, ['Jennifer Davis']);
+  assert.match(
+    teamNote('Jennifer Davis', 'Greer 9am & 11am Service'),
+    /^Add Jennifer Davis to the team for Greer 9am & 11am Service in Planning Center so they show up automatically next time\.$/
+  );
+
+  const options = {
+    rosterNames: teamPeople(roster),
+    extraNames: pcoPeople.map((p) => p.full_name),
+    allowedPositions: ['Vocals', 'Drums'],
+    folderId: 'f1',
+    folderName: 'Greer 9am & 11am Service',
+  };
+  let v = validateRules({ schemaVersion: 1, positions: ['Vocals', 'Drums'], people: rulePeople }, options);
+  assert.equal(v.ok, true, JSON.stringify(v.errors));
+  assert.ok(
+    v.warnings.some((w) => /Jennifer Davis is not on the team in Planning Center/.test(w)),
+    v.warnings.join('\n')
+  );
+
+  // After the leader adds Jennifer in Planning Center, a re-sync brings her into the
+  // team roster: she leaves pending, gets a rules row, and the warning goes away.
+  const rosterAfterSync = [...roster, { name: 'Jennifer Davis', personId: 'p4', positions: ['Vocals'] }];
+  const splitAfter = splitRulePeople(rulePeople, rosterAfterSync);
+  assert.ok(splitAfter.team.includes('Jennifer Davis'));
+  assert.deepEqual(splitAfter.pending, []);
+  v = validateRules(
+    { schemaVersion: 1, positions: ['Vocals', 'Drums'], people: rulePeople },
+    { ...options, rosterNames: teamPeople(rosterAfterSync) }
+  );
+  assert.equal(v.ok, true, JSON.stringify(v.errors));
+  assert.ok(!v.warnings.some((w) => /Jennifer Davis/.test(w)), v.warnings.join('\n'));
+});
+
+test('scheduler places only team roster people; non-team rule people are not scheduled or counted', () => {
+  const folder = { id: 'students-2', name: 'Greer Students' };
+  const roster = [
+    { name: 'Alex Smith', personId: 's1', positions: ['Worship Leader', 'Vocals'] },
+    { name: 'Riley Cole', personId: 's2', positions: ['Drums'] },
+  ];
+  const rules = emptyRules(folder, { positions: ['Worship Leader', 'Vocals', 'Drums'] });
+  rules.people['Ghost Person'] = { frequency: 'every_week', positions: ['Drums'] };
+  rules.people['Riley Cole'] = { frequency: 'once_a_month' };
+  const plans = [
+    {
+      id: 'prev',
+      date: '2026-01-25',
+      title: '',
+      times: [{ startsAt: '2026-01-25T14:00:00Z', endsAt: '2026-01-25T15:15:00Z' }],
+      members: [{ name: 'Ghost Person', personId: 'ghost', position: 'Drums', status: 'confirmed' }],
+    },
+    {
+      id: 'w1',
+      date: '2026-02-01',
+      title: '',
+      times: [{ startsAt: '2026-02-01T14:00:00Z', endsAt: '2026-02-01T15:15:00Z' }],
+      members: [],
+    },
+  ];
+  const out = buildProposal({ month: '2026-02', folder, roster, rules, plans, peopleData: {} });
+  // The non-team person has a position override and an every-week rule, but is never placed.
+  for (const row of out.rows) {
+    assert.ok(!(out.schedule[row.key].Drums || []).includes('Ghost Person'), `${row.date}: non-team person placed`);
+  }
+  assert.ok((out.schedule.w1.Drums || []).includes('Riley Cole'), 'team member should fill Drums');
+  // Workload lists team roster people only.
+  assert.ok(out.workload.some((w) => w.person === 'Riley Cole'));
+  assert.ok(!out.workload.some((w) => w.person === 'Ghost Person'), 'non-team person must not be in workload');
+  const checked = checkSchedule(out.schedule, hydrateContext(out, out.rules));
+  assert.ok(!checked.workload.some((w) => w.person === 'Ghost Person'), 'non-team person must not be in live workload');
+  // A non-team person on last month's plan does not count in previous workload.
+  assert.equal(out.context.prevWorkload['Ghost Person'] || 0, 0);
+  assert.equal(out.context.prevWorkload['Riley Cole'] || 0, 0);
 });
 
 test('AI prompt contains the format, folder, people and current rules', () => {

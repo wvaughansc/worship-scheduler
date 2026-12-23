@@ -19,6 +19,7 @@ engine/                    shared rules + scheduling engine (browser and Node)
   engine/rules.js          Greer rules, new-folder defaults, strict validator, diff
   engine/engine.js         context, solver, checker, proposal output, live re-check
   engine/ai-prompt.js      "Start with AI" prompt text (one place)
+  engine/rules-view.js     Rules tab people list (team roster only) and search helpers
   engine/dates.js          date helpers (America/New_York)
 scripts/                   GitHub Action (Node 20, no dependencies)
   scripts/pco.mjs          read-only Planning Center client
@@ -32,9 +33,9 @@ tests/                     engine, validator and Greer rule tests (npm test)
 
 | Table | Purpose |
 | --- | --- |
-| `service_types` | Folders (Planning Center service types): `id` = PCO service type id, `name`, `enabled`, `roster` (JSON), `positions` (JSON), `last_synced_at`. |
+| `service_types` | Folders (Planning Center service types): `id` = PCO service type id, `name`, `enabled`, `roster` (JSON, team roster from the people on the service type's teams in Planning Center only), `positions` (JSON), `last_synced_at`. |
 | `allowlist` | `email` (lowercase), `role` (`editor` or `viewer`), `is_admin`, `folders` (text[] of service type ids), `home_folder`, `active`. |
-| `pco_people` | Snapshot of every Planning Center person, for the rules "add person" search. |
+| `pco_people` | Snapshot of every Planning Center person, for the rules "add person" search only. It is never used as the roster or for scheduling. |
 | `rules` | Current rules file per folder (`folder_id` -> JSON), `version`, `updated_by`, `updated_at`. |
 | `rules_history` | Previous rules versions; a trigger keeps the last 10 per folder. |
 | `schedules` | Monthly proposal per folder (`folder_id`, `month`), `data` (JSON), optional `manual_edits` saved by editors. |
@@ -107,6 +108,6 @@ npm test
 - **Sign-in.** Google sign-in via Supabase Auth. Not on the allowlist -> sees nothing.
 - **Folders.** Home folder opens by default. Other allowed folders can be viewed read-only. Viewers are read-only everywhere. Editors edit their home folder (admins edit all).
 - **Schedule tab.** Table of the month's plans (one column per plan, midweek or Saturday plans are normal rows), per-slot dropdowns that re-check live, workload summary, violations/exceptions (critical, attention, notes), final recommendation, copy table, and optional Save changes (stored as `manual_edits`; Reset returns to the generated proposal).
-- **Rules tab.** Per-person table with fixed choices, pair rules, position rules, app-wide default, optional advanced replacement rules and preferences, add-person search across all Planning Center people (with an on-team note for non-team people), **Start with AI** (one copy action with the current rules file plus the format and people lists), and **Import rules** (check -> diff -> confirm -> save).
+- **Rules tab.** Per-person table built from the folder's team roster only (the people on that service type's team in Planning Center). Extra people do not get a row. Fixed choices for every person, pair rules, position rules, app-wide default, optional advanced replacement rules and preferences, add-person search across all Planning Center people (a person outside the team gets a flagged note to add them to the team in Planning Center; the next sync brings them into the roster and they get a row), **Start with AI** (one copy action with the current rules file plus the format and people lists), and **Import rules** (check -> diff -> confirm -> save). The scheduling engine uses the same team roster for assignments and workload/rest counts.
 - **History tab.** Last 10 versions with who changed what, and restore.
 - **Access tab (admin).** Turn folders on/off, manage the allowlist (email, role, admin, folders, home folder, active).

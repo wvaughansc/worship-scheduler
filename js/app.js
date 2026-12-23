@@ -27,6 +27,7 @@ import {
   diffRules,
 } from '../engine/rules.js';
 import { buildAiPrompt } from '../engine/ai-prompt.js';
+import { teamPeople, splitRulePeople, searchPeople, teamNote } from '../engine/rules-view.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
@@ -447,12 +448,15 @@ async function ensurePcoPeople() {
 }
 
 function rosterNames() {
-  return (state.folder.roster || []).map((r) => r.name).filter(Boolean);
+  return teamPeople(state.folder.roster || []);
+}
+function pendingPeopleNames() {
+  const rv = state.rulesView;
+  if (!rv) return [];
+  return splitRulePeople(rv.edit.people || {}, state.folder.roster || []).pending;
 }
 function allPeopleNames() {
-  const rv = state.rulesView;
-  const extra = rv ? Object.keys(rv.edit.people || {}) : [];
-  return uniq([...rosterNames(), ...extra]).sort((a, b) => a.localeCompare(b));
+  return uniq([...rosterNames(), ...pendingPeopleNames()]).sort((a, b) => a.localeCompare(b));
 }
 function allowedPositions() {
   const rv = state.rulesView;
@@ -497,9 +501,8 @@ function personRowHtml(name) {
   const rv = state.rulesView;
   const editable = canEdit();
   const dis = editable ? '' : 'disabled';
-  const rosterPerson = (state.folder.roster || []).find((r) => r.name === name) || null;
+  const rosterPerson = (state.folder.roster || []).find((r) => String((r && r.name) || '').replace(/\s+/g, ' ').trim() === name) || null;
   const rule = rv.edit.people[name];
-  const onTeam = !!rosterPerson;
   const defFreq = (rv.edit.defaults && rv.edit.defaults.frequency) || DEFAULT_FREQUENCY;
   const freq = rule && rule.frequency ? rule.frequency : '';
   const positions = rule && Array.isArray(rule.positions) && rule.positions.length ? rule.positions : (rosterPerson && rosterPerson.positions) || [];
@@ -517,9 +520,8 @@ function personRowHtml(name) {
     : '<span class="muted small">No other people yet.</span>';
   return `<tr>
     <td>
-      <div class="person-name">${esc(name)}${onTeam ? '' : '<span class="not-team">not on team</span>'}</div>
+      <div class="person-name">${esc(name)}</div>
       <div class="person-pos">${esc(positions.length ? positions.join(', ') : 'no positions yet')}</div>
-      ${onTeam ? '' : `<div class="team-note">Add ${esc(name)} to the team for ${esc(state.folder.name)} in Planning Center so they show up automatically next time.</div>`}
     </td>
     <td><select data-change="person-field" data-person="${esc(name)}" data-field="frequency" ${dis}>${freqOptions}</select></td>
     <td><select data-change="person-field" data-person="${esc(name)}" data-field="maxPerMonth" ${dis}>${maxOptions}</select></td>
@@ -537,19 +539,19 @@ function searchResultsHtml() {
   const rv = state.rulesView;
   const q = rv.searchQuery.trim().toLowerCase();
   if (!q) return '';
-  const roster = state.folder.roster || [];
-  const rosterSet = new Set(roster.map((r) => r.name));
-  const rosterMatches = roster.filter((r) => r.name.toLowerCase().includes(q)).slice(0, 6);
-  const pcoMatches = (state.pcoPeople || [])
-    .filter((p) => (p.full_name || '').toLowerCase().includes(q) && !rosterSet.has(p.full_name) && !rv.edit.people[p.full_name])
-    .slice(0, 8);
-  if (!rosterMatches.length && !pcoMatches.length) return '<p class="hint" style="margin-top:8px">No matches. Check the spelling in Planning Center.</p>';
+  const result = searchPeople({
+    roster: state.folder.roster || [],
+    pcoPeople: state.pcoPeople || [],
+    query: rv.searchQuery,
+    rulePeople: rv.edit.people || {},
+  });
+  if (!result.team.length && !result.outside.length) return '<p class="hint" style="margin-top:8px">No matches. Check the spelling in Planning Center.</p>';
   let html = '<div class="search-results">';
-  for (const p of rosterMatches) {
-    html += `<div class="search-result"><span>${esc(p.name)} <span class="muted">· already on the team (listed above)</span></span></div>`;
+  for (const name of result.team) {
+    html += `<div class="search-result"><span>${esc(name)} <span class="muted">· already on the team (listed above)</span></span></div>`;
   }
-  for (const p of pcoMatches) {
-    html += `<div class="search-result"><span>${esc(p.full_name)} <span class="muted">· in Planning Center, not on this team</span></span><button class="btn small secondary" type="button" data-action="add-person" data-name="${esc(p.full_name)}">Add rule</button></div>`;
+  for (const name of result.outside) {
+    html += `<div class="search-result"><span>${esc(name)} <span class="muted">· in Planning Center, not on this team</span></span><button class="btn small secondary" type="button" data-action="add-person" data-name="${esc(name)}">Add rule</button></div>`;
   }
   html += '</div>';
   return html;
@@ -592,9 +594,10 @@ function renderRules() {
   const dis = editable ? '' : 'disabled';
   const folder = state.folder;
   const roster = folder.roster || [];
+  const team = teamPeople(roster);
   const names = allPeopleNames();
   const positions = allowedPositions();
-  const extraPeople = Object.keys(rv.edit.people || {}).filter((n) => !roster.some((r) => r.name === n));
+  const pendingPeople = splitRulePeople(rv.edit.people || {}, roster).pending;
   const dirty = JSON.stringify(rv.saved) !== JSON.stringify(rv.edit);
 
   const pairRows = (rv.edit.pairs || [])
@@ -665,22 +668,22 @@ function renderRules() {
 
     <section class="card">
       <h2>People and rules</h2>
-      <p class="hint">Everyone on this folder's team in Planning Center is listed. Changes are made with fixed choices only. Notes are for people and are ignored by the scheduler.</p>
+      <p class="hint">Only people on this folder's team in Planning Center are listed. Changes are made with fixed choices only. Notes are for people and are ignored by the scheduler.</p>
       <div class="table-wrap">
         <table class="rules-table">
           <thead><tr><th>Person</th><th>How often</th><th>Max per month</th><th>Schedule first</th><th>Exempt from rest rules</th><th>Can't share a Sunday with</th><th>Note</th></tr></thead>
           <tbody>
-            ${roster.map((r) => personRowHtml(r.name)).join('')}
-            ${extraPeople.map((n) => personRowHtml(n)).join('')}
+            ${team.length ? team.map((name) => personRowHtml(name)).join('') : '<tr><td colspan="7" class="muted">No one is on this folder\'s team in Planning Center yet. Add people to the team in Planning Center, then run the schedule sync.</td></tr>'}
           </tbody>
         </table>
       </div>
       <h3>Add a person from Planning Center</h3>
-      <p class="hint">Search the team and everyone else in Planning Center. A person who is not on this team can get a rule now, but they must be added to the team in Planning Center before the scheduler can place them.</p>
+      <p class="hint">Search the team and everyone else in Planning Center. A person outside the team does not get a row here. Add them to the team in Planning Center, then run the schedule sync, and they get a row.</p>
       <div class="search-box">
         <input type="text" id="personSearch" data-input="person-search" value="${esc(rv.searchQuery)}" placeholder="Search Planning Center people by name" ${dis}>
       </div>
       <div id="personSearchResults">${searchResultsHtml()}</div>
+      ${pendingPeople.length ? `<div class="team-note" id="pendingNotes">${pendingPeople.map((n) => `<div class="search-result"><span><span class="not-team">not on team</span> ${esc(teamNote(n, folder.name))}</span><button class="btn small secondary" type="button" data-action="remove-pending" data-name="${esc(n)}" ${dis}>Remove rule</button></div>`).join('')}</div>` : ''}
     </section>
 
     <section class="card">
@@ -1036,6 +1039,13 @@ async function onClick(e) {
       rv.searchQuery = '';
       renderRules();
       toast(`Added ${name}. Add them to this team in Planning Center so they show up automatically next time.`);
+      return;
+    }
+    if (action === 'remove-pending') {
+      const name = el.dataset.name;
+      const rv = state.rulesView;
+      if (rv.edit.people[name]) delete rv.edit.people[name];
+      renderRules();
       return;
     }
     if (action === 'check-import') {

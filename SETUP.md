@@ -88,7 +88,7 @@ In GitHub: repo `wvaughansc/worship-scheduler` -> **Settings -> Secrets and vari
 2. First run:
    - Pulls all Planning Center service types into `service_types` as folders. Only the Greer adult folder (name like Greer 9am & 11am, Greer Adult Worship) is turned on; all others start off.
    - Snapshots all Planning Center people into `pco_people`.
-   - Builds the roster for each target folder from its Planning Center teams plus people on recent plans.
+   - Builds the roster for each target folder from the people on its Planning Center teams only. The full Planning Center people list is saved to `pco_people` for the rules search box, not as the roster.
    - Seeds Greer rules for the Greer adult folder (see README); other folders get an empty rules file (default: at most once a month, no back-to-back).
    - Writes the month's proposal to `schedules`.
 3. If the Action fails, open the run log. The usual causes are a missing secret or a Supabase URL/key mismatch.

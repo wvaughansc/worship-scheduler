@@ -172,7 +172,7 @@ function deriveRuleState(rules, people, rosterPositions, rows, prevLastRow) {
       exemptRest: !!pr.exemptRest,
       cannotShareSundayWith: Array.isArray(pr.cannotShareSundayWith) ? pr.cannotShareSundayWith.slice() : [],
       note: pr.note || '',
-      onTeam: pr.onTeam !== false,
+      onTeam: Object.prototype.hasOwnProperty.call(rosterPositions || {}, name),
     };
     const fromRule = Array.isArray(pr.positions) && pr.positions.length ? pr.positions : null;
     const fromRoster = rosterPositions[name] || [];
@@ -258,7 +258,9 @@ export function buildContext(input) {
 
   // People = everyone on the folder's team in Planning Center plus anyone named
   // in the rules file (for example a person found by search who is not on the team yet).
+  // Only the team roster (rosterSet) can be scheduled and counts for workload/rest.
   const people = roster.map((r) => r.name).filter(Boolean);
+  const rosterSet = new Set(people);
   for (const name of Object.keys(rules.people || {})) {
     if (!people.includes(name)) people.push(name);
   }
@@ -333,7 +335,7 @@ export function buildContext(input) {
   for (const plan of prevPlans) {
     for (const m of planMembers(plan)) {
       const name = canonicalPerson(m.name);
-      if (!peopleSet.has(name)) continue;
+      if (!rosterSet.has(name)) continue;
       prevWorkload[name] = (prevWorkload[name] || 0) + 1;
       const pos = normalizeName(m.position) || 'Unknown';
       prevPositions[name][pos] = (prevPositions[name][pos] || 0) + 1;
@@ -625,7 +627,7 @@ function buildRowOptions(ctx, state, row) {
     const limit = rep.maxPerMonth || 1;
     if ((state.repsUsed[key] || 0) + (repsUsedDelta[key] || 0) >= limit) continue;
     if (!ctx.positions.includes(rep.position)) continue;
-    if (!ctx.people.includes(rep.by)) continue;
+    if (!(ctx.rosterNames || []).includes(rep.by)) continue;
     if (!positionsFor(ctx, rep.by).includes(rep.position)) continue;
     const cur = fixed[rep.position] || [];
     if (cur.length && !cur.every((n) => n === rep.for)) continue;
@@ -664,7 +666,7 @@ function buildRowOptions(ctx, state, row) {
     const slotsNeeded = Math.max(0, (ctx.slotsPerPosition[position] || 1) - (fixed[position] || []).length);
     if (slotsNeeded === 0) continue;
     const isRequired = ctx.requiredPositions.includes(position);
-    const pool = ctx.people.filter((n) => positionsFor(ctx, n).includes(position));
+    const pool = ctx.people.filter((n) => (ctx.rosterNames || []).includes(n) && positionsFor(ctx, n).includes(position));
     const scored = [];
     for (const name of pool) {
       const freq = ctx.personRules[name].frequency;
@@ -1149,8 +1151,9 @@ export function checkSchedule(schedule, ctx) {
     }
   }
 
-  // Workload
-  const workload = ctx.people.map((person) => {
+  // Workload (team roster only; people named in rules who are not on the team
+  // never get an assignment, so they do not count here).
+  const workload = (ctx.rosterNames && ctx.rosterNames.length ? ctx.rosterNames : ctx.people).map((person) => {
     const posMap = positionsByPerson[person] || {};
     const posParts = [];
     const posOrder = [...ctx.positions, ...Object.keys(posMap).filter((p) => !ctx.positions.includes(p))];

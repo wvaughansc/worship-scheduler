@@ -246,7 +246,9 @@ async function main() {
       planRecords.push({ id: plan.id, date: plan.date, title: plan.title, times, members });
     }
 
-    // 4. Roster = everyone on the folder's teams in Planning Center.
+    // 4. Roster = everyone on the folder's teams in Planning Center only.
+    // The rules list and the engine's workload/rest counts use this team roster,
+    // never the full pco_people search snapshot.
     let teamRoster = [];
     try {
       teamRoster = await pco.roster(serviceTypeId);
@@ -258,10 +260,11 @@ async function main() {
       if (!r.name) continue;
       rosterByPerson.set(r.personId, { name: r.name, personId: r.personId, positions: uniq(r.positions) });
     }
-    // Union with people scheduled in the window so nobody on a plan is missing.
-    for (const [personId, name] of namesFromPlans) {
-      if (!rosterByPerson.has(personId)) rosterByPerson.set(personId, { name, personId, positions: [] });
+    // Plan history adds positions for team members when the token cannot read
+    // position assignments. It never adds people who are not on the team.
+    for (const [personId] of namesFromPlans) {
       const rec = rosterByPerson.get(personId);
+      if (!rec) continue;
       for (const pos of positionsFromPlans.get(personId) || []) {
         if (!rec.positions.includes(pos)) rec.positions.push(pos);
       }
