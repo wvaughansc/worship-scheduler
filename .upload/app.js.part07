@@ -1,0 +1,219 @@
+      else delete rule.cannotShareSundayWith;
+      rv.edit.people[name] = rule;
+      renderRules();
+      return;
+    }
+
+    if (change === 'pair-field') {
+      const rv = state.rulesView;
+      const i = Number(el.dataset.index);
+      const p = rv.edit.pairs[i];
+      if (!p) return;
+      const field = el.dataset.field;
+      if (field === 'rule') p.rule = el.value;
+      else {
+        p.people = [p.people[0] || '', p.people[1] || ''];
+        p.people[field === 'a' ? 0 : 1] = el.value;
+      }
+      updateRulesDirty();
+      return;
+    }
+
+    if (change === 'position-rule-field') {
+      const rv = state.rulesView;
+      const i = Number(el.dataset.index);
+      const p = rv.edit.positionRules[i];
+      if (!p) return;
+      const field = el.dataset.field;
+      if (field === 'rule') p.rule = el.value;
+      else {
+        p.positions = [p.positions[0] || '', p.positions[1] || ''];
+        p.positions[field === 'pa' ? 0 : 1] = el.value;
+      }
+      updateRulesDirty();
+      return;
+    }
+
+    if (change === 'replacement-field') {
+      const rv = state.rulesView;
+      const r = rv.edit.replacements[Number(el.dataset.index)];
+      if (!r) return;
+      const field = el.dataset.field;
+      r[field] = field === 'maxPerMonth' ? Number(el.value) : el.value;
+      updateRulesDirty();
+      return;
+    }
+
+    if (change === 'preference-field') {
+      const rv = state.rulesView;
+      const p = rv.edit.preferences[Number(el.dataset.index)];
+      if (!p) return;
+      p[el.dataset.field] = el.value;
+      updateRulesDirty();
+      return;
+    }
+
+    if (change === 'import-file') {
+      const rv = state.rulesView;
+      const file = el.files && el.files[0];
+      if (!file) return;
+      const text = await file.text();
+      rv.importText = text;
+      const ta = $('#importText');
+      if (ta) ta.value = text;
+      rv.importResult = null;
+      const box = $('#importResultBox');
+      if (box) box.innerHTML = '';
+      toast(`Loaded ${file.name}. Press Check file.`);
+      return;
+    }
+
+    if (change === 'folder-enabled') {
+      const id = el.dataset.id;
+      await state.api.update('service_types', `id=eq.${enc(id)}`, { enabled: el.checked });
+      const f = state.allFolders.find((x) => x.id === id);
+      if (f) f.enabled = el.checked;
+      if (state.folder && state.folder.id === id) state.folder.enabled = el.checked;
+      renderHeader();
+      toast(`${f ? f.name : 'Folder'} ${el.checked ? 'turned on' : 'turned off'}.`);
+      return;
+    }
+
+    if (change === 'allow-field') {
+      const row = state.access.allow.find((r) => r.email === el.dataset.email);
+      if (!row) return;
+      const field = el.dataset.field;
+      if (field === 'role') row.role = el.value;
+      else if (field === 'home_folder') row.home_folder = el.value || null;
+      else row[field] = el.checked;
+      return;
+    }
+
+    if (change === 'allow-folder') {
+      const row = state.access.allow.find((r) => r.email === el.dataset.email);
+      if (!row) return;
+      const fid = el.dataset.folder;
+      const set = new Set(row.folders || []);
+      if (el.checked) set.add(fid);
+      else set.delete(fid);
+      row.folders = [...set];
+      return;
+    }
+  } catch (err) {
+    toast(err && err.message ? err.message : String(err), 'bad');
+  }
+}
+
+function onInput(e) {
+  const el = e.target;
+  const input = el.dataset.input;
+  if (!input) return;
+  const rv = state.rulesView;
+  if (!rv) return;
+  if (input === 'person-note') {
+    const name = el.dataset.person;
+    const rule = rv.edit.people[name] ? { ...rv.edit.people[name] } : {};
+    if (el.value.trim()) rule.note = el.value;
+    else delete rule.note;
+    rv.edit.people[name] = rule;
+    updateRulesDirty();
+    return;
+  }
+  if (input === 'pair-note') {
+    const p = rv.edit.pairs[Number(el.dataset.index)];
+    if (p) p.note = el.value;
+    updateRulesDirty();
+    return;
+  }
+  if (input === 'position-rule-note') {
+    const p = rv.edit.positionRules[Number(el.dataset.index)];
+    if (p) p.note = el.value;
+    updateRulesDirty();
+    return;
+  }
+  if (input === 'preference-note') {
+    const p = rv.edit.preferences[Number(el.dataset.index)];
+    if (p) p.note = el.value;
+    updateRulesDirty();
+    return;
+  }
+  if (input === 'preference-field-text') return;
+  if (input === 'person-search') {
+    rv.searchQuery = el.value;
+    const box = $('#personSearchResults');
+    if (box) box.innerHTML = searchResultsHtml();
+    return;
+  }
+  if (input === 'import-text') {
+    rv.importText = el.value;
+    rv.importResult = null;
+    const box = $('#importResultBox');
+    if (box) box.innerHTML = '';
+  }
+}
+
+// ---------- Boot ----------
+
+async function boot() {
+  if (!CONFIG.SUPABASE_URL || !CONFIG.SUPABASE_ANON_KEY) {
+    gate(setupHtml());
+    return;
+  }
+  state.api = new SupabaseClient(CONFIG.SUPABASE_URL, CONFIG.SUPABASE_ANON_KEY);
+  state.api.captureRedirect();
+  state.api.loadSession();
+  const authError = state.api.takeAuthError();
+  if (!state.api.session) {
+    gate(signInHtml(authError));
+    wireGate();
+    return;
+  }
+  try {
+    const session = await state.api.ensureSession();
+    if (!session) {
+      gate(signInHtml('Your session expired. Sign in again.'));
+      wireGate();
+      return;
+    }
+    const user = await state.api.user();
+    if (!user || !user.email) {
+      await state.api.signOut();
+      gate(signInHtml('Could not read your Google account email. Sign in again.'));
+      wireGate();
+      return;
+    }
+    state.email = String(user.email).toLowerCase();
+    const rows = await state.api.select('allowlist', `email=eq.${enc(state.email)}&active=eq.true&select=*`);
+    if (!rows || !rows.length) {
+      gate(notAllowedHtml());
+      wireGate();
+      return;
+    }
+    state.allow = rows[0];
+    state.allFolders = (await state.api.select('service_types', 'select=*&order=name.asc')) || [];
+    const allowed = allowedFolders();
+    if (!allowed.length) {
+      gate(`<h1>No folders yet</h1><p>Your account is on the allowlist, but no folders are assigned yet. Ask Will to add a folder to your allowlist row in the Access tab.</p><div class="g-actions"><button class="btn secondary" id="gateSignOut" type="button">Sign out</button></div>`);
+      wireGate();
+      return;
+    }
+    state.month = currentMonth();
+    const params = new URLSearchParams(location.search);
+    if (params.get('month') && /^\d{4}-\d{2}$/.test(params.get('month'))) state.month = params.get('month');
+    if (params.get('tab')) state.tab = params.get('tab');
+    const home = allowed.find((f) => f.id === homeFolderId()) || allowed[0];
+    state.folder = home;
+    if (params.get('folder') && allowed.some((f) => f.id === params.get('folder'))) {
+      state.folder = allowed.find((f) => f.id === params.get('folder'));
+    }
+    try { parseMonth(state.month); } catch (e) { state.month = currentMonth(); }
+    showApp();
+    initShell();
+    await showTab();
+  } catch (err) {
+    gate(`<h1>Could not open the app</h1><p>${esc(err && err.message ? err.message : String(err))}</p><div class="g-actions"><button class="btn" id="gateRetry" type="button">Try again</button></div>`);
+    wireGate();
+  }
+}
+
+boot();
