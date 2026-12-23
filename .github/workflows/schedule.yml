@@ -1,0 +1,46 @@
+name: Worship schedule
+
+# Reads Planning Center (read-only) and writes the month's proposals to Supabase.
+# It NEVER writes to Planning Center.
+on:
+  workflow_dispatch:
+    inputs:
+      month:
+        description: "Month to plan (YYYY-MM). Leave blank for next month."
+        required: false
+        default: ""
+      folder:
+        description: "Folder: Planning Center service type id or name. Leave blank for all enabled folders."
+        required: false
+        default: ""
+  schedule:
+    # 20th of each month at 14:00 UTC (9/10 AM Eastern): proposes the next month.
+    - cron: "0 14 20 * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: worship-schedule
+  cancel-in-progress: false
+
+jobs:
+  schedule:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      TZ: America/New_York
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Build proposals and save to Supabase
+        run: node scripts/sync.mjs
+        env:
+          PCO_CLIENT_ID: ${{ secrets.PCO_CLIENT_ID }}
+          PCO_CLIENT_SECRET: ${{ secrets.PCO_CLIENT_SECRET }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          MONTH: ${{ inputs.month }}
+          FOLDER: ${{ inputs.folder }}

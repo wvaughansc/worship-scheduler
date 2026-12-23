@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Grace Church Worship Scheduler</title>
+<link rel="stylesheet" href="assets/app.css">
+</head>
+<body>
+
+<div id="gate" class="gate">
+  <div class="gate-card" id="gateCard">Loading…</div>
+</div>
+
+<div id="app" class="hidden">
+  <header class="topbar">
+    <div class="topbar-row">
+      <div class="brand">
+        <div class="brand-name">Grace Church Worship Scheduler</div>
+        <div class="brand-sub" id="userLine"></div>
+      </div>
+      <div class="pickers">
+        <label class="picker"><span>Folder</span><select id="folderSelect" aria-label="Folder"></select></label>
+        <label class="picker"><span>Month</span><input type="month" id="monthInput" aria-label="Month"></label>
+        <button class="btn ghost small" id="signOutBtn" type="button">Sign out</button>
+      </div>
+    </div>
+    <nav class="tabs" id="tabs" aria-label="Sections">
+      <button type="button" data-tab="schedule" class="tab active">Schedule</button>
+      <button type="button" data-tab="rules" class="tab">Rules</button>
+      <button type="button" data-tab="history" class="tab">History</button>
+      <button type="button" data-tab="access" class="tab hidden" id="accessTab">Access</button>
+    </nav>
+  </header>
+  <main id="main"></main>
+</div>
+
+<div id="toast" class="toast hidden" role="status"></div>
+<script type="module" src="js/app.js"></script>
+</body>
+</html>
