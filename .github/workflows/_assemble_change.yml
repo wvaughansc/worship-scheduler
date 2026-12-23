@@ -11,8 +11,8 @@ jobs:
       - name: Apply patch
         run: |
           set -e
-          cat .upload/c7_0 .upload/c7_1 | gunzip > /tmp/change.patch
-          echo "a61886599204262e6786a2572af76017a7cce3f04200e72bdbb91b881dafb863  /tmp/change.patch" | sha256sum -c -
+          cat .upload/d7_0 .upload/d7_1 .upload/d7_2 .upload/d7_3 .upload/d7_4 | gunzip > /tmp/change.patch
+          echo "4fd2b46ffcf3e35a9cafa765abaf2db79efcd13192d237be3c8f4dbcb04a4831  /tmp/change.patch" | sha256sum -c -
           git apply --whitespace=nowarn /tmp/change.patch
           git rm -r .upload
           rm -f .github/workflows/_assemble_change.yml
@@ -20,4 +20,5 @@ jobs:
           git config user.email "will102.mail@gmail.com"
           git add -A
           git commit -m "Round 6: refresh only by default; build proposals only when asked"
-          for i in 1 2 3 4 5; do git push && break || sleep 3; done
+          for i in 1 2 3 4 5; do if git push origin HEAD:main; then exit 0; fi; sleep 3; done
+          exit 1
