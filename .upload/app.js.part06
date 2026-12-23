@@ -1,0 +1,272 @@
+      <select id="newAllowRole" aria-label="New leader role"><option value="editor">Editor</option><option value="viewer">Viewer</option></select>
+      <label class="checkbox-line"><input type="checkbox" id="newAllowAdmin"> Admin</label>
+      <button class="btn" type="button" data-action="add-allow">Add to allowlist</button>
+    </div>
+    <p class="hint">After adding, tick the folders they can see, choose their home folder and press Save on their row.</p>
+  </section>
+  <footer class="page-foot">Admins can see every folder and manage the allowlist. Folders not in a leader's list are hidden from them.</footer>`;
+  void folderMap;
+  $('#main').innerHTML = html;
+}
+
+// ---------- Event handlers ----------
+
+async function onClick(e) {
+  const el = e.target.closest('[data-action]');
+  if (!el) return;
+  const action = el.dataset.action;
+  try {
+    // Schedule
+    if (action === 'go-rules') {
+      state.tab = 'rules';
+      await showTab();
+      return;
+    }
+    if (action === 'copy-table') {
+      const s = state.sched;
+      const text = scheduleToText(s.data, s.schedule);
+      try {
+        await navigator.clipboard.writeText(text);
+        toast('Copied the schedule table.');
+      } catch (err) {
+        const ta = $('#copyArea');
+        if (ta) {
+          ta.focus();
+          ta.select();
+          toast('Select the text in the copy-ready box and copy it.', 'bad');
+        }
+      }
+      return;
+    }
+    if (action === 'save-schedule') {
+      const s = state.sched;
+      if (!canEdit()) return;
+      await state.api.update('schedules', `folder_id=eq.${enc(state.folder.id)}&month=eq.${enc(state.month)}`, {
+        manual_edits: s.schedule,
+        updated_at: new Date().toISOString(),
+      });
+      s.row.manual_edits = clone(s.schedule);
+      s.dirty = false;
+      updateScheduleResults();
+      toast('Schedule changes saved.');
+      return;
+    }
+    if (action === 'reset-schedule') {
+      if (!canEdit()) return;
+      await state.api.update('schedules', `folder_id=eq.${enc(state.folder.id)}&month=eq.${enc(state.month)}`, { manual_edits: null });
+      await loadSchedule();
+      toast('Reset to the generated proposal.');
+      return;
+    }
+
+    // Rules
+    if (action === 'save-rules') {
+      if (!canEdit()) return;
+      await saveRules(state.rulesView.edit);
+      return;
+    }
+    if (action === 'start-ai') {
+      await startWithAi();
+      return;
+    }
+    if (action === 'add-pair') {
+      const rv = state.rulesView;
+      rv.edit.pairs = rv.edit.pairs || [];
+      rv.edit.pairs.push({ people: ['', ''], rule: 'never_together', note: '' });
+      renderRules();
+      return;
+    }
+    if (action === 'remove-pair') {
+      state.rulesView.edit.pairs.splice(Number(el.dataset.index), 1);
+      renderRules();
+      return;
+    }
+    if (action === 'add-position-rule') {
+      const rv = state.rulesView;
+      rv.edit.positionRules = rv.edit.positionRules || [];
+      rv.edit.positionRules.push({ rule: 'never_same_sunday', positions: ['', ''], note: '' });
+      renderRules();
+      return;
+    }
+    if (action === 'remove-position-rule') {
+      state.rulesView.edit.positionRules.splice(Number(el.dataset.index), 1);
+      renderRules();
+      return;
+    }
+    if (action === 'add-replacement') {
+      const rv = state.rulesView;
+      rv.edit.replacements = rv.edit.replacements || [];
+      rv.edit.replacements.push({ for: '', by: '', position: '', when: 'when_available', maxPerMonth: 1, note: '' });
+      renderRules();
+      return;
+    }
+    if (action === 'remove-replacement') {
+      state.rulesView.edit.replacements.splice(Number(el.dataset.index), 1);
+      renderRules();
+      return;
+    }
+    if (action === 'add-preference') {
+      const rv = state.rulesView;
+      rv.edit.preferences = rv.edit.preferences || [];
+      rv.edit.preferences.push({ person: '', position: '', preference: 'avoid', note: '' });
+      renderRules();
+      return;
+    }
+    if (action === 'remove-preference') {
+      state.rulesView.edit.preferences.splice(Number(el.dataset.index), 1);
+      renderRules();
+      return;
+    }
+    if (action === 'add-person') {
+      const name = el.dataset.name;
+      const rv = state.rulesView;
+      if (!rv.edit.people[name]) rv.edit.people[name] = { onTeam: false };
+      rv.searchQuery = '';
+      renderRules();
+      toast(`Added ${name}. Add them to this team in Planning Center so they show up automatically next time.`);
+      return;
+    }
+    if (action === 'check-import') {
+      checkImport();
+      return;
+    }
+    if (action === 'confirm-import') {
+      const rv = state.rulesView;
+      if (!rv.importResult || !rv.importResult.ok) return;
+      await saveRules(rv.importResult.rules);
+      return;
+    }
+    if (action === 'cancel-import') {
+      const rv = state.rulesView;
+      rv.importResult = null;
+      rv.importText = '';
+      renderRules();
+      return;
+    }
+
+    // History
+    if (action === 'restore-history') {
+      if (!canEdit()) return;
+      const entry = state.history.entries.find((x) => String(x.id) === String(el.dataset.id));
+      if (!entry) return;
+      const v = validateRules(entry.rules, validationOptions());
+      if (!v.ok) {
+        toast('That old version cannot be restored: ' + v.errors[0], 'bad');
+        return;
+      }
+      await state.api.upsert('rules', { folder_id: state.folder.id, rules: v.rules, updated_by: state.email }, 'folder_id');
+      toast(`Restored version ${entry.version} as a new version.`);
+      await loadHistory();
+      return;
+    }
+
+    // Access
+    if (action === 'save-allow') {
+      const row = state.access.allow.find((r) => r.email === el.dataset.email);
+      if (!row) return;
+      await state.api.upsert(
+        'allowlist',
+        { email: row.email, role: row.role, is_admin: !!row.is_admin, folders: row.folders, home_folder: row.home_folder || null, active: !!row.active },
+        'email'
+      );
+      toast(`Saved ${row.email}.`);
+      return;
+    }
+    if (action === 'delete-allow') {
+      const email = el.dataset.email;
+      if (!confirm(`Remove ${email} from the allowlist? They will see nothing after their next sign-in.`)) return;
+      await state.api.delete('allowlist', `email=eq.${enc(email)}`);
+      await loadAccess();
+      toast(`Removed ${email}.`);
+      return;
+    }
+    if (action === 'add-allow') {
+      const emailEl = $('#newAllowEmail');
+      const email = (emailEl.value || '').trim().toLowerCase();
+      if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
+        toast('Enter a valid email address.', 'bad');
+        return;
+      }
+      if (state.access.allow.some((r) => r.email === email)) {
+        toast('That email is already on the allowlist.', 'bad');
+        return;
+      }
+      const row = {
+        email,
+        role: $('#newAllowRole').value || 'editor',
+        is_admin: $('#newAllowAdmin').checked,
+        folders: [],
+        home_folder: null,
+        active: true,
+      };
+      await state.api.upsert('allowlist', row, 'email');
+      await loadAccess();
+      toast(`Added ${email}. Now pick their folders and press Save on their row.`);
+      return;
+    }
+  } catch (err) {
+    toast(err && err.message ? err.message : String(err), 'bad');
+  }
+}
+
+async function onChange(e) {
+  const el = e.target;
+  const change = el.dataset.change;
+  if (!change) return;
+  try {
+    if (change === 'slot') {
+      const s = state.sched;
+      if (!canEdit() || !s || !s.row) return;
+      const { row, pos, slot } = el.dataset;
+      if (!s.schedule[row]) s.schedule[row] = {};
+      const arr = (s.schedule[row][pos] || []).slice();
+      while (arr.length < Number(slot) + 1) arr.push('');
+      arr[Number(slot)] = el.value;
+      s.schedule[row][pos] = arr.filter(Boolean);
+      s.dirty = true;
+      updateScheduleResults();
+      return;
+    }
+
+    if (change === 'default-rule') {
+      const rv = state.rulesView;
+      if (!canEdit()) return;
+      rv.edit.defaults = rv.edit.defaults || { frequency: DEFAULT_FREQUENCY, noBackToBack: true };
+      if (el.dataset.field === 'frequency') rv.edit.defaults.frequency = el.value;
+      if (el.dataset.field === 'noBackToBack') rv.edit.defaults.noBackToBack = el.checked;
+      renderRules();
+      return;
+    }
+
+    if (change === 'person-field') {
+      const rv = state.rulesView;
+      if (!canEdit()) return;
+      const name = el.dataset.person;
+      const field = el.dataset.field;
+      const rule = rv.edit.people[name] ? { ...rv.edit.people[name] } : {};
+      if (field === 'frequency') {
+        if (el.value) rule.frequency = el.value;
+        else delete rule.frequency;
+      } else if (field === 'maxPerMonth') {
+        if (el.value) rule.maxPerMonth = Number(el.value);
+        else delete rule.maxPerMonth;
+      } else if (field === 'priority' || field === 'exemptRest') {
+        if (el.checked) rule[field] = true;
+        else delete rule[field];
+      }
+      rv.edit.people[name] = rule;
+      if (field === 'frequency') renderRules();
+      else updateRulesDirty();
+      return;
+    }
+
+    if (change === 'share') {
+      const rv = state.rulesView;
+      if (!canEdit()) return;
+      const name = el.dataset.person;
+      const other = el.dataset.other;
+      const rule = rv.edit.people[name] ? { ...rv.edit.people[name] } : {};
+      const list = new Set(rule.cannotShareSundayWith || []);
+      if (el.checked) list.add(other);
+      else list.delete(other);
+      if (list.size) rule.cannotShareSundayWith = [...list];
