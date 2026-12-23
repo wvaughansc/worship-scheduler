@@ -1,0 +1,194 @@
+        <textarea class="mono" id="importText" data-input="import-text" placeholder="Paste the rules file JSON here" style="margin-top:8px" ${dis}>${esc(rv.importText || '')}</textarea>
+        <div class="toolbar"><button class="btn secondary" type="button" data-action="check-import" ${dis}>Check file</button></div>
+        <div id="importResultBox">${importResultHtml()}</div>
+      </details>
+    </section>`;
+  $('#main').innerHTML = html;
+}
+
+function updateRulesDirty() {
+  const rv = state.rulesView;
+  const el = $('#rulesDirty');
+  if (!rv || !el) return;
+  el.textContent = JSON.stringify(rv.saved) !== JSON.stringify(rv.edit) ? 'Unsaved changes' : 'No unsaved changes';
+}
+
+async function saveRules(rulesToSave) {
+  const rv = state.rulesView;
+  const v = validateRules(rulesToSave, validationOptions());
+  if (!v.ok) {
+    rv.errors = v.errors;
+    renderRules();
+    toast('Rules were not saved. Fix the items listed.', 'bad');
+    return false;
+  }
+  await state.api.upsert('rules', { folder_id: state.folder.id, rules: v.rules, updated_by: state.email }, 'folder_id');
+  const ruleRows = await state.api.select('rules', `folder_id=eq.${enc(state.folder.id)}&select=*`);
+  const row = ruleRows[0];
+  rv.savedRow = row;
+  rv.saved = clone(row.rules);
+  rv.edit = clone(row.rules);
+  rv.errors = [];
+  rv.importResult = null;
+  rv.importText = '';
+  renderRules();
+  toast(`Rules saved. Version ${row.version}.`);
+  return true;
+}
+
+async function startWithAi() {
+  const rv = state.rulesView;
+  const prompt = buildAiPrompt({
+    folder: state.folder,
+    rules: rv.edit,
+    roster: state.folder.roster || [],
+    pcoPeople: state.pcoPeople || [],
+    positions: allowedPositions(),
+  });
+  rv.promptText = prompt;
+  let copied = false;
+  try {
+    await navigator.clipboard.writeText(prompt);
+    copied = true;
+  } catch (e) {
+    copied = false;
+  }
+  rv.promptCopied = copied;
+  renderRules();
+  toast(copied ? 'Copied the prompt and rules file. Paste it into your AI.' : 'Could not copy automatically. Copy the text from the box that opened.', copied ? '' : 'bad');
+}
+
+function currentOrEmptyRules() {
+  const rv = state.rulesView;
+  return rv.savedRow ? rv.saved : emptyRules(state.folder, { positions: state.folder.positions || [] });
+}
+
+function checkImport() {
+  const rv = state.rulesView;
+  const text = (rv.importText || '').trim();
+  rv.errors = [];
+  if (!text) {
+    rv.importResult = { ok: false, errors: ['Paste a rules file or choose a .json file first.'] };
+    renderRules();
+    return;
+  }
+  const v = validateRules(text, validationOptions());
+  if (!v.ok) {
+    rv.importResult = { ok: false, errors: v.errors };
+    renderRules();
+    return;
+  }
+  rv.importResult = {
+    ok: true,
+    rules: v.rules,
+    warnings: v.warnings,
+    diff: diffRules(currentOrEmptyRules(), v.rules),
+  };
+  renderRules();
+}
+
+// ---------- History tab ----------
+
+async function loadHistory() {
+  $('#main').innerHTML = '<div class="card"><p class="muted">Loading history…</p></div>';
+  const [rows, ruleRows] = await Promise.all([
+    state.api.select('rules_history', `folder_id=eq.${enc(state.folder.id)}&select=*&order=changed_at.desc,id.desc&limit=10`),
+    state.api.select('rules', `folder_id=eq.${enc(state.folder.id)}&select=*`),
+  ]);
+  const current = ruleRows && ruleRows[0] ? ruleRows[0] : null;
+  const entries = (rows || []).map((h, i) => {
+    const newer = i === 0 ? (current ? current.rules : null) : rows[i - 1].rules;
+    return { ...h, changes: diffRules(h.rules, newer) };
+  });
+  state.history = { current, entries };
+  renderHistory();
+}
+
+function renderHistory() {
+  const h = state.history;
+  const editable = canEdit();
+  let html = `<section class="card"><h2>Rule change history — ${esc(state.folder.name)}</h2>
+    <p class="hint">The app keeps the last 10 versions of this folder's rules, with who changed them and what changed. ${h.current ? `Current version: ${h.current.version}${h.current.updated_by ? ` (${esc(h.current.updated_by)})` : ''}.` : ''}</p>`;
+  if (!h.entries.length) {
+    html += '<p class="muted">No saved rules yet, so there is no history.</p>';
+  } else {
+    for (const e of h.entries) {
+      const when = e.changed_at ? new Date(e.changed_at).toLocaleString('en-US', { timeZone: 'America/New_York' }) : '';
+      html += `<div class="card" style="margin-bottom:12px;box-shadow:none">
+        <div class="toolbar" style="margin:0 0 6px"><strong>Version ${e.version}</strong><span class="muted small">saved by ${esc(e.changed_by || 'unknown')} · replaced ${esc(when)}</span><span class="spacer"></span>${editable ? `<button class="btn small secondary" type="button" data-action="restore-history" data-id="${e.id}">Restore this version</button>` : ''}</div>
+        <ul class="diff-list">${e.changes.map((c) => `<li>${esc(c)}</li>`).join('')}</ul>
+      </div>`;
+    }
+  }
+  html += '</section>';
+  $('#main').innerHTML = readOnlyBanner() + html;
+}
+
+// ---------- Access tab (admin) ----------
+
+async function loadAccess() {
+  if (!state.allow.is_admin) {
+    $('#main').innerHTML = '<div class="card"><div class="banner bad">Only admins can open this tab.</div></div>';
+    return;
+  }
+  $('#main').innerHTML = '<div class="card"><p class="muted">Loading access…</p></div>';
+  const [allowRows, folderRows] = await Promise.all([
+    state.api.select('allowlist', 'select=*&order=email.asc'),
+    state.api.select('service_types', 'select=*&order=name.asc'),
+  ]);
+  state.allFolders = folderRows || [];
+  state.access = { allow: (allowRows || []).map((r) => ({ ...r, folders: [...(r.folders || [])] })) };
+  renderHeader();
+  renderAccess();
+}
+
+function renderAccess() {
+  const a = state.access;
+  if (!a) return;
+  const folders = state.allFolders || [];
+  const folderMap = new Map(folders.map((f) => [f.id, f]));
+  let html = `<section class="card"><h2>Folders (Planning Center service types)</h2>
+    <p class="hint">Each service type is a schedulable folder. Turned-on folders are built by the monthly GitHub Action and appear in the folder dropdown. The roster and positions are refreshed by the Action.</p>
+    <div class="table-wrap"><table class="plain"><thead><tr><th>On</th><th>Folder</th><th>Service type id</th><th>Positions found</th><th>Roster</th><th>Last synced</th></tr></thead><tbody>`;
+  for (const f of folders) {
+    const synced = f.last_synced_at ? new Date(f.last_synced_at).toLocaleString('en-US', { timeZone: 'America/New_York' }) : '—';
+    html += `<tr>
+      <td><input type="checkbox" data-change="folder-enabled" data-id="${esc(f.id)}" ${f.enabled ? 'checked' : ''} aria-label="Enable ${esc(f.name)}"></td>
+      <td>${esc(f.name)}</td>
+      <td><code>${esc(f.id)}</code></td>
+      <td>${esc((f.positions || []).join(', ') || '—')}</td>
+      <td class="num">${(f.roster || []).length}</td>
+      <td class="small muted">${esc(synced)}</td>
+    </tr>`;
+  }
+  if (!folders.length) html += '<tr><td colspan="6" class="muted">No folders yet. Run the GitHub Action once to pull service types from Planning Center.</td></tr>';
+  html += '</tbody></table></div></section>';
+
+  html += `<section class="card"><h2>Allowlist</h2>
+    <p class="hint">Only these emails can see anything after Google sign-in. Give each leader a home folder (editable if editor) and the folders they may view. Viewers and other folders open read-only.</p>
+    <div class="table-wrap"><table><thead><tr><th>Email</th><th>Role</th><th>Admin</th><th>Folders they can see</th><th>Home folder</th><th>Active</th><th></th></tr></thead><tbody>`;
+  for (const row of a.allow) {
+    const folderChecks = folders
+      .map((f) => `<label class="checkbox-line" style="white-space:nowrap"><input type="checkbox" data-change="allow-folder" data-email="${esc(row.email)}" data-folder="${esc(f.id)}" ${row.folders.includes(f.id) ? 'checked' : ''}> ${esc(f.name)}</label>`)
+      .join('');
+    const homeOptions = optionList(folders.map((f) => ({ value: f.id, label: f.name })), row.home_folder || '', 'First enabled folder');
+    html += `<tr data-allow-row="${esc(row.email)}">
+      <td><strong>${esc(row.email)}</strong></td>
+      <td><select data-change="allow-field" data-email="${esc(row.email)}" data-field="role">
+        <option value="editor" ${row.role === 'editor' ? 'selected' : ''}>Editor</option>
+        <option value="viewer" ${row.role === 'viewer' ? 'selected' : ''}>Viewer</option>
+      </select></td>
+      <td><input type="checkbox" data-change="allow-field" data-email="${esc(row.email)}" data-field="is_admin" ${row.is_admin ? 'checked' : ''}></td>
+      <td>${folderChecks || '<span class="muted">No folders yet.</span>'}</td>
+      <td><select data-change="allow-field" data-email="${esc(row.email)}" data-field="home_folder">${homeOptions}</select></td>
+      <td><input type="checkbox" data-change="allow-field" data-email="${esc(row.email)}" data-field="active" ${row.active ? 'checked' : ''}></td>
+      <td style="white-space:nowrap">
+        <button class="btn small" type="button" data-action="save-allow" data-email="${esc(row.email)}">Save</button>
+        <button class="btn small danger" type="button" data-action="delete-allow" data-email="${esc(row.email)}">Remove</button>
+      </td>
+    </tr>`;
+  }
+  html += '</tbody></table></div>';
+  html += `<h3>Add a leader</h3>
+    <div class="toolbar">
+      <input type="email" id="newAllowEmail" placeholder="name@example.com" aria-label="New leader email">
