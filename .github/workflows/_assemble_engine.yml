@@ -11,8 +11,8 @@ jobs:
       - name: Assemble engine/engine.js from chunks
         run: |
           mkdir -p engine
-          cat .upload/engine.js.part1 .upload/engine.js.part2 .upload/engine.js.part3 > engine/engine.js
-          rm -f .upload/engine.js.part1 .upload/engine.js.part2 .upload/engine.js.part3
+          cat .upload/engine.js.part01 .upload/engine.js.part02 .upload/engine.js.part03 .upload/engine.js.part04 .upload/engine.js.part05 .upload/engine.js.part06 > engine/engine.js
+          rm -f .upload/engine.js.part01 .upload/engine.js.part02 .upload/engine.js.part03 .upload/engine.js.part04 .upload/engine.js.part05 .upload/engine.js.part06
           rm -f .github/workflows/_assemble_engine.yml
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"

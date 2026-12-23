@@ -11,8 +11,8 @@ jobs:
       - name: Assemble js/app.js from chunks
         run: |
           mkdir -p js
-          cat .upload/app.js.part1 .upload/app.js.part2 .upload/app.js.part3 > js/app.js
-          rm -f .upload/app.js.part1 .upload/app.js.part2 .upload/app.js.part3
+          cat .upload/app.js.part01 .upload/app.js.part02 .upload/app.js.part03 .upload/app.js.part04 .upload/app.js.part05 .upload/app.js.part06 .upload/app.js.part07 > js/app.js
+          rm -f .upload/app.js.part01 .upload/app.js.part02 .upload/app.js.part03 .upload/app.js.part04 .upload/app.js.part05 .upload/app.js.part06 .upload/app.js.part07
           rm -f .github/workflows/_assemble_app.yml
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
