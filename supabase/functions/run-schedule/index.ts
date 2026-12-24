@@ -133,16 +133,39 @@ Deno.serve(async (req: Request) => {
   if (!folderId || !/^\d{4}-\d{2}$/.test(month)) return fail(FAILED);
 
   let folders: any[] = [];
+  let ignoreAvColumn = true;
   try {
-    const stRes = await fetch(`${supabaseUrl}/rest/v1/service_types?select=id,enabled&order=name.asc`, { headers: adminHeaders });
-    folders = stRes.ok ? await stRes.json() : [];
+    const stRes = await fetch(`${supabaseUrl}/rest/v1/service_types?select=id,enabled,ignore_av&order=name.asc`, { headers: adminHeaders });
+    if (stRes.ok) folders = await stRes.json();
+    else ignoreAvColumn = false;
   } catch (_e) {
     folders = [];
+    ignoreAvColumn = false;
   }
+  // Older databases may not have the ignore_av column yet. Fall back safely:
+  // read the folder list without it, and use the value sent by the page.
+  if (!ignoreAvColumn) {
+    try {
+      const stRes = await fetch(`${supabaseUrl}/rest/v1/service_types?select=id,enabled&order=name.asc`, { headers: adminHeaders });
+      folders = stRes.ok ? await stRes.json() : [];
+    } catch (_e) {
+      folders = [];
+    }
+  }
+  if (!Array.isArray(folders)) folders = [];
   if (!canEditFolder(allow, folderId, folders)) {
     return fail('Only an editor for this folder can build it.', 'forbidden', 403);
   }
   if (!ghToken || !ghRepo) return fail(NOT_SETUP, 'not_set_up');
+
+  // AV filtering for this run: the folder setting, the page's Ignore AV state,
+  // or an unchecked "Show AV positions" box all leave AV positions out.
+  const folderRow = folders.find((f: any) => String(f && f.id) === folderId) || null;
+  const folderIgnoresAv = !!(ignoreAvColumn && folderRow && folderRow.ignore_av === true);
+  const fromPage = typeof body.ignoreAv === 'boolean' || typeof body.showAv === 'boolean';
+  const ignoreAv = folderIgnoresAv || body.ignoreAv === true || body.showAv === false;
+  const ignoreAvInput = ignoreAv ? 'true' : 'false';
+  console.log('run-schedule: start', folderId, month, 'ignore_av', ignoreAvInput, 'source', fromPage ? 'page+db' : 'db');
 
   const startedAfter = Date.now() - 10000;
   try {
@@ -151,12 +174,16 @@ Deno.serve(async (req: Request) => {
       {
         method: 'POST',
         headers: ghHeaders,
-        body: JSON.stringify({ ref: 'main', inputs: { month, folder: folderId, build: 'true' } }),
+        body: JSON.stringify({ ref: 'main', inputs: { month, folder: folderId, build: 'true', ignore_av: ignoreAvInput } }),
       }
     );
-    if (!dispatch.ok) return fail(FAILED);
-  } catch (_e) {
-    return fail(FAILED);
+    if (!dispatch.ok) {
+      console.error('run-schedule: dispatch failed', dispatch.status);
+      return fail(FAILED, 'failed', 200, `dispatch_${dispatch.status}`);
+    }
+  } catch (e) {
+    console.error('run-schedule: dispatch error', e && e.message);
+    return fail(FAILED, 'failed', 200, 'dispatch_error');
   }
 
   // Find the new run id. The dispatch call does not return it, so read the run list.
@@ -177,5 +204,6 @@ Deno.serve(async (req: Request) => {
     }
     await new Promise((r) => setTimeout(r, 1000));
   }
-  return fail(FAILED);
+  console.error('run-schedule: run id not found');
+  return fail(FAILED, 'failed', 200, 'run_id_missing');
 });

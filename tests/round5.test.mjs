@@ -432,8 +432,11 @@ test('per-folder ignore_av setting: SQL column default false and Greer seed ON o
 test('sync passes the per-folder setting to the build and seeds only the Greer folder as ON', () => {
   const sync = fs.readFileSync(path.join(root, 'scripts/sync.mjs'), 'utf8');
   assert.match(sync, /ignore_av: avIgnoreSeed\(t\.name\)/);
-  assert.match(sync, /ignoreAv: !!folder\.ignore_av/);
-  assert.match(sync, /ignore_av: !!folder\.ignore_av/);
+  // Round 9: a Run can pass IGNORE_AV, which wins; blank falls back to the folder value.
+  assert.match(sync, /const ignoreAv = ignoreAvFlag === null \? folderIgnoresAv : ignoreAvFlag;/);
+  assert.match(sync, /const folderIgnoresAv = ignoreAvColumn \? !!folder\.ignore_av : false;/);
+  assert.match(sync, /folder: \{ id: serviceTypeId, name: folder\.name, ignore_av: ignoreAv \}/);
+  assert.match(sync, /\bignoreAv,\n/);
 });
 
 test('engine default is include AV (setting off) when no folder setting is given', () => {

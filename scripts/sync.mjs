@@ -111,6 +111,13 @@ async function main() {
   const month = monthArg || defaultPlanMonth();
   parseMonth(month);
   const folderArg = (argValue('--folder') || process.env.FOLDER || '').trim();
+  // AV input from a Run (true/false). Blank uses the folder's ignore_av setting.
+  const ignoreAvInput = (argValue('--ignore-av') || process.env.IGNORE_AV || '').trim().toLowerCase();
+  const ignoreAvFlag = ignoreAvInput === 'true' || ignoreAvInput === '1'
+    ? true
+    : ignoreAvInput === 'false' || ignoreAvInput === '0'
+      ? false
+      : null;
   const dryRun = process.argv.includes('--dry-run');
   const build = syncBuildMode(process.argv.slice(2), process.env);
   const outDir = argValue('--out', 'out');
@@ -174,7 +181,16 @@ async function main() {
     console.log(`  ${node.name}${node.campus && node.campus !== node.name ? ` [${node.campus}]` : ''}: ${node.ids.length} service type${node.ids.length === 1 ? '' : 's'}${sub}`);
   }
   let folders;
+  let ignoreAvColumn = true;
   if (db) {
+    // The ignore_av column is added by sql/schema.sql. If it is not there yet,
+    // skip that field instead of failing the whole run.
+    try {
+      await db.get('service_types?select=ignore_av&limit=1');
+    } catch (err) {
+      ignoreAvColumn = false;
+      console.warn('service_types.ignore_av column is missing. Run sql/schema.sql to add it. AV filtering uses the run input only.');
+    }
     const existing = await db.get('service_types?select=id,name,enabled&order=name.asc');
     const existingIds = new Set(existing.map((r) => r.id));
     const fresh = pcoTypes.filter((t) => !existingIds.has(t.id));
@@ -190,7 +206,7 @@ async function main() {
           folder_name: t.folder_name,
           folder_path: t.folder_path,
           pco_campus: t.pco_campus,
-          ignore_av: avIgnoreSeed(t.name),
+          ...(ignoreAvColumn ? { ignore_av: avIgnoreSeed(t.name) } : {}),
         })),
         'id'
       );
@@ -418,10 +434,15 @@ async function main() {
       results.push({ folder: folder.name, folderId: serviceTypeId, month, built: false });
       continue;
     }
+    // AV filtering for this build: the Run input wins when it is set; otherwise
+    // use the folder setting (false when the ignore_av column does not exist).
+    const folderIgnoresAv = ignoreAvColumn ? !!folder.ignore_av : false;
+    const ignoreAv = ignoreAvFlag === null ? folderIgnoresAv : ignoreAvFlag;
+    console.log(`AV positions: ${ignoreAv ? 'ignored' : 'included'}${ignoreAvFlag === null ? ' (folder setting)' : ' (from Run)'}`);
     const proposal = buildProposal({
       month,
-      folder: { id: serviceTypeId, name: folder.name, ignore_av: !!folder.ignore_av },
-      ignoreAv: !!folder.ignore_av,
+      folder: { id: serviceTypeId, name: folder.name, ignore_av: ignoreAv },
+      ignoreAv,
       plans: planRecords,
       roster,
       peopleData,

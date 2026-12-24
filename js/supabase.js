@@ -9,6 +9,7 @@ export class SupabaseClient {
     this.url = String(url || '').replace(/\/+$/, '');
     this.key = String(anonKey || '');
     this.session = null;
+    this.refreshPromise = null;
   }
 
   // ----- Session -----
@@ -73,21 +74,39 @@ export class SupabaseClient {
     location.assign(url);
   }
 
-  async refresh() {
-    if (!this.session || !this.session.refresh_token) return null;
-    const res = await fetch(`${this.url}/auth/v1/token?grant_type=refresh_token`, {
-      method: 'POST',
-      headers: { apikey: this.key, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ refresh_token: this.session.refresh_token }),
+  // One refresh at a time: the refresh token works once, so several calls
+  // that need a new sign-in token share the same request instead of racing.
+  refresh() {
+    if (!this.session || !this.session.refresh_token) return Promise.resolve(null);
+    if (this.refreshPromise) return this.refreshPromise;
+    this.refreshPromise = this.doRefresh().finally(() => {
+      this.refreshPromise = null;
     });
+    return this.refreshPromise;
+  }
+
+  async doRefresh() {
+    const refreshToken = this.session && this.session.refresh_token;
+    if (!refreshToken) return null;
+    let res;
+    try {
+      res = await fetch(`${this.url}/auth/v1/token?grant_type=refresh_token`, {
+        method: 'POST',
+        headers: { apikey: this.key, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ refresh_token: refreshToken }),
+      });
+    } catch (e) {
+      return null;
+    }
     if (!res.ok) {
-      this.saveSession(null);
+      // Only clear the session if a newer sign-in has not replaced it.
+      if (this.session && this.session.refresh_token === refreshToken) this.saveSession(null);
       return null;
     }
     const data = await res.json();
     this.saveSession({
       access_token: data.access_token,
-      refresh_token: data.refresh_token || this.session.refresh_token,
+      refresh_token: data.refresh_token || refreshToken,
       token_type: data.token_type || 'bearer',
       expires_in: data.expires_in || 3600,
       expires_at: Date.now() + Number(data.expires_in || 3600) * 1000,
@@ -149,8 +168,10 @@ export class SupabaseClient {
       try {
         detail = await res.text();
       } catch (e) {}
-      const err = new Error(`Request failed (${res.status}): ${detail.slice(0, 300)}`);
+      const table = String(pathAndQuery || '').split('?')[0];
+      const err = new Error(`Request failed (${res.status}) on ${table}: ${detail.slice(0, 300)}`);
       err.status = res.status;
+      err.table = table;
       throw err;
     }
     if (res.status === 204) return null;

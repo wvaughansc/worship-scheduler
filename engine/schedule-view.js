@@ -18,6 +18,7 @@ export const NOT_REFRESHED_NOTE = 'This month has not been refreshed from Planni
 export const LOADING_PLANS_MESSAGE = 'Loading plans from Planning Center...';
 export const UPDATING_PLANS_MESSAGE = 'Updating...';
 export const PLANS_FETCH_FAILED_MESSAGE = 'Could not load the latest plans from Planning Center.';
+export const PLANS_BUSY_MESSAGE = 'Planning Center is busy right now. Saved plans are still shown.';
 export const PLAN_STALE_MS = 10 * 60 * 1000;
 export const PLAN_PREFETCH_MAX_IN_FLIGHT = 2;
 
@@ -81,10 +82,11 @@ export function planPrefetchTargets(options = {}) {
 // - ok with plans: use the fresh plans (saved or empty) and their synced_at.
 // - function missing or unreachable (not_deployed): silent fallback to the
 //   saved schedule_plans row, no error note.
-// - other failure: keep saved plans and show a plain note.
+// - other failure: keep saved plans and show a plain note. busy is true when
+//   Planning Center rate-limited the request (429), and detail is a safe code.
 export function planRefreshResult(resp, ctx = {}) {
   if (!resp || resp.not_deployed) {
-    return { updated: false, error: false, silent: true, planMonth: null };
+    return { updated: false, error: false, silent: true, planMonth: null, busy: false, detail: '' };
   }
   if (resp.ok && Array.isArray(resp.plans)) {
     const syncedAt = resp.synced_at || new Date(ctx.now == null ? Date.now() : ctx.now).toISOString();
@@ -92,6 +94,8 @@ export function planRefreshResult(resp, ctx = {}) {
       updated: true,
       error: false,
       silent: false,
+      busy: false,
+      detail: '',
       planMonth: {
         folder_id: String(ctx.folderId || ''),
         month: String(ctx.month || ''),
@@ -100,7 +104,15 @@ export function planRefreshResult(resp, ctx = {}) {
       },
     };
   }
-  return { updated: false, error: true, silent: false, planMonth: null };
+  const busy = resp.code === 'rate_limited' || /429/.test(String(resp.detail || ''));
+  return {
+    updated: false,
+    error: true,
+    silent: false,
+    planMonth: null,
+    busy,
+    detail: String(resp.detail || resp.code || ''),
+  };
 }
 
 function cleanStatus(raw) {

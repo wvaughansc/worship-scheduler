@@ -151,7 +151,11 @@ export function emptyDayInfo() {
 
 function deriveRuleState(rules, people, rosterPositions, rows, prevLastRow, ignoreAv = false) {
   const r = rules || {};
-  const positions = (r.positions || []).map(normalizeName).filter(Boolean).filter((p) => !(ignoreAv && isAvPosition(p)));
+  const positions = (r.positions || [])
+    .map(normalizeName)
+    .filter(Boolean)
+    .filter((p) => !isShadowPosition(p))
+    .filter((p) => !(ignoreAv && isAvPosition(p)));
   const requiredPositions = (r.requiredPositions || positions).filter((p) => positions.includes(p));
   const slotsPerPosition = {};
   for (const [pos, n] of Object.entries(r.slotsPerPosition || {})) {
@@ -344,7 +348,11 @@ export function buildContext(input) {
   }
 
   function positionsList() {
-    return (rules.positions || []).map(normalizeName).filter(Boolean).filter((p) => !(ignoreAv && isAvPosition(p)));
+    return (rules.positions || [])
+      .map(normalizeName)
+      .filter(Boolean)
+      .filter((p) => !isShadowPosition(p))
+      .filter((p) => !(ignoreAv && isAvPosition(p)));
   }
 
   // Assignments a person ignores (for example a Cabin team assignment) do not

@@ -45,7 +45,8 @@ test('workflow has a build input that defaults to false and passes BUILD to the 
 
 test('Edge Function Run dispatch asks the workflow to build a proposal', () => {
   const fn = read('supabase/functions/run-schedule/index.ts');
-  assert.match(fn, /inputs:\s*\{\s*month,\s*folder:\s*folderId,\s*build:\s*'true'\s*\}/);
+  // Round 9: the dispatch also carries the AV choice for this run.
+  assert.match(fn, /inputs:\s*\{\s*month,\s*folder:\s*folderId,\s*build:\s*'true',\s*ignore_av:\s*ignoreAvInput\s*\}/);
   assert.match(fn, /actions\/workflows\/schedule\.yml\/dispatches/);
 });
 

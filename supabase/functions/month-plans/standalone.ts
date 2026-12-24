@@ -97,6 +97,7 @@ function localDate(iso, timeZone = 'America/New_York') {
 // Secrets: PCO_CLIENT_ID, PCO_CLIENT_SECRET, SUPABASE_URL,
 // SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY. No secret is ever returned.
 
+
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
@@ -113,8 +114,10 @@ function json(body, status = 200) {
   });
 }
 
-function fail(code, message, status = 200) {
-  return json({ ok: false, code, message }, status);
+// detail is a short, non-secret code (for logs and the small page hint) so we
+// can tell which call failed without exposing any secret.
+function fail(code, message, status = 200, detail = '') {
+  return json(detail ? { ok: false, code, message, detail } : { ok: false, code, message }, status);
 }
 
 // Read access is enough: active allowlist row, admin or folder in the list.
@@ -198,19 +201,48 @@ function prevMonth(month) {
   return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}`;
 }
 
-function makePco({ env, fetchImpl, now }) {
+const PCO_ATTEMPTS = 3;
+const PCO_RETRY_BASE_MS = 250;
+
+function wait(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function makePco({ env, fetchImpl, now, retryBaseMs = PCO_RETRY_BASE_MS }) {
   const authHeader = pcoAuthHeader(env);
 
+  // Planning Center rate-limits bursts with 429. Wait a little and try again
+  // (also on 5xx) before giving up; a failed call is never saved as empty data.
   async function get(path) {
     const headers = { Authorization: authHeader, Accept: 'application/json', 'User-Agent': 'worship-scheduler' };
-    const res = await fetchImpl(pcoBase(env) + path, { headers });
-    if (!res.ok) {
+    let lastStatus = 0;
+    for (let attempt = 0; attempt < PCO_ATTEMPTS; attempt++) {
+      let res;
+      try {
+        res = await fetchImpl(pcoBase(env) + path, { headers });
+      } catch (e) {
+        lastStatus = 0;
+        if (attempt < PCO_ATTEMPTS - 1) {
+          await wait(retryBaseMs * (attempt + 1));
+          continue;
+        }
+        throw e;
+      }
+      if (res.ok) return res.json();
+      lastStatus = res.status;
       console.error('month-plans: PCO request failed', res.status, path);
+      const retryable = res.status === 429 || res.status >= 500;
+      if (retryable && attempt < PCO_ATTEMPTS - 1) {
+        await wait(retryBaseMs * (attempt + 1));
+        continue;
+      }
       const err = new Error(`PCO request failed (${res.status})`);
       err.status = res.status;
       throw err;
     }
-    return res.json();
+    const err = new Error(`PCO request failed (${lastStatus})`);
+    err.status = lastStatus;
+    throw err;
   }
 
   async function getAll(path, options = {}) {
@@ -273,29 +305,35 @@ function makePco({ env, fetchImpl, now }) {
     return out.filter((p) => p.date && p.date <= stopDate).sort((a, b) => a.date.localeCompare(b.date));
   }
 
+  async function getFirst(paths) {
+    let lastError = null;
+    for (const path of paths) {
+      try {
+        return await getAll(path);
+      } catch (e) {
+        // try the next path
+        lastError = e;
+      }
+    }
+    throw lastError || new Error('PCO request failed');
+  }
+
   async function planTimes(serviceTypeId, planId) {
     const paths = [
       `/plans/${encodeURIComponent(planId)}/plan_times`,
       `/service_types/${encodeURIComponent(serviceTypeId)}/plans/${encodeURIComponent(planId)}/plan_times`,
     ];
-    for (const path of paths) {
-      try {
-        const rows = await getAll(path);
-        return rows
-          .map((t) => t.attributes || t)
-          .filter((a) => a.starts_at)
-          .sort((a, b) => Date.parse(a.starts_at) - Date.parse(b.starts_at))
-          .map((a) => ({
-            startsAt: new Date(a.starts_at).toISOString(),
-            endsAt: a.ends_at ? new Date(a.ends_at).toISOString() : null,
-            timeType: a.time_type || 'service',
-            name: a.name || '',
-          }));
-      } catch (e) {
-        // try the next path
-      }
-    }
-    return [];
+    const rows = await getFirst(paths);
+    return rows
+      .map((t) => t.attributes || t)
+      .filter((a) => a.starts_at)
+      .sort((a, b) => Date.parse(a.starts_at) - Date.parse(b.starts_at))
+      .map((a) => ({
+        startsAt: new Date(a.starts_at).toISOString(),
+        endsAt: a.ends_at ? new Date(a.ends_at).toISOString() : null,
+        timeType: a.time_type || 'service',
+        name: a.name || '',
+      }));
   }
 
   async function teamMembers(serviceTypeId, planId) {
@@ -303,14 +341,7 @@ function makePco({ env, fetchImpl, now }) {
       `/service_types/${encodeURIComponent(serviceTypeId)}/plans/${encodeURIComponent(planId)}/team_members`,
       `/plans/${encodeURIComponent(planId)}/team_members`,
     ];
-    for (const path of paths) {
-      try {
-        return await getAll(path);
-      } catch (e) {
-        // try the next path
-      }
-    }
-    return [];
+    return getFirst(paths);
   }
 
   return { allPeople, plansWindow, planTimes, teamMembers };
@@ -383,8 +414,10 @@ async function handleMonthPlans(req, deps = {}) {
     return fail('not_set_up', NOT_SETUP);
   }
 
+  const retryBaseMs = deps.retryBaseMs == null ? PCO_RETRY_BASE_MS : Number(deps.retryBaseMs);
+
   try {
-    const pco = makePco({ env, fetchImpl, now });
+    const pco = makePco({ env, fetchImpl, now, retryBaseMs });
 
     // Same window as sync.mjs: start at the previous month, stop at month end,
     // then keep only the target month. People and the plan list are independent.
@@ -397,7 +430,7 @@ async function handleMonthPlans(req, deps = {}) {
     const records = await mapWithConcurrency(plans, DETAIL_CONCURRENCY, async (plan) => {
       const [times, rows] = await Promise.all([
         pco.planTimes(folderId, plan.id),
-        pco.teamMembers(folderId, plan.id).catch(() => []),
+        pco.teamMembers(folderId, plan.id),
       ]);
       const built = buildPlanRecord({
         id: plan.id,
@@ -421,13 +454,15 @@ async function handleMonthPlans(req, deps = {}) {
     });
     if (!upRes.ok) {
       console.error('month-plans: save failed', upRes.status, await upRes.text().catch(() => ''));
-      return fail('failed', FAILED);
+      return fail('failed', FAILED, 200, `save_${upRes.status}`);
     }
 
     return json({ ok: true, plans: monthPlans, synced_at: syncedAt });
   } catch (e) {
-    console.error('month-plans: failed', e && e.message);
-    return fail('failed', FAILED);
+    const status = Number(e && e.status) || 0;
+    console.error('month-plans: failed', status || 'error', e && e.message);
+    if (status === 429) return fail('rate_limited', FAILED, 200, 'pco_429');
+    return fail('failed', FAILED, 200, status ? `pco_${status}` : 'pco_failed');
   }
 }
 

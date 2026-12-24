@@ -43,6 +43,7 @@ import {
   LOADING_PLANS_MESSAGE,
   UPDATING_PLANS_MESSAGE,
   PLANS_FETCH_FAILED_MESSAGE,
+  PLANS_BUSY_MESSAGE,
   PLAN_PREFETCH_MAX_IN_FLIGHT,
   needsPlanRefresh,
   planLoadState,
@@ -91,6 +92,7 @@ const state = {
   planLoadingKey: '',
   planUpdatingKey: '',
   planErrorKey: '',
+  planErrorDetail: '',
   prefetchQueue: [],
   prefetchSeen: new Set(),
   prefetchActive: 0,
@@ -248,8 +250,18 @@ async function showTab() {
   }
 }
 
-function errorCard() {
-  return '<div class="card"><div class="banner bad">Could not load this page. Try again in a minute.</div></div>';
+function errorCard(err) {
+  const msg = String((err && err.message) || '');
+  const m = /Request failed \((\d+)\)(?: on ([a-z_]+))?/.exec(msg);
+  const status = m ? Number(m[1]) : 0;
+  const table = m && m[2] ? m[2] : '';
+  let text = 'Could not load this page. Try again in a minute.';
+  if (status === 401 || status === 403) text = 'Could not load this page. Your sign-in is no longer valid. Sign in again, then try again.';
+  else if (status >= 500) text = 'Could not load this page. The service did not answer. Try again in a minute.';
+  const detail = status
+    ? `${table ? `Failed while loading ${table}` : 'Load failed'} (code ${status}).`
+    : '';
+  return `<div class="card"><div class="banner bad">${esc(text)}${detail ? `<div class="small" style="margin-top:4px">${esc(detail)}</div>` : ''}</div></div>`;
 }
 function readOnlyBanner() {
   if (canEdit()) return '';
@@ -264,13 +276,22 @@ async function loadSchedule() {
   const folder = state.folder;
   const month = state.month;
   $('#main').innerHTML = '<div class="card"><p class="muted">Loading schedule…</p></div>';
-  const [schedRows, ruleRows, folderRows, planRows, historyRows] = await Promise.all([
-    state.api.select('schedules', `folder_id=eq.${enc(folder.id)}&month=eq.${enc(month)}&select=*`),
-    state.api.select('rules', `folder_id=eq.${enc(folder.id)}&select=*`),
-    state.api.select('service_types', `id=eq.${enc(folder.id)}&select=*`),
-    state.api.select('schedule_plans', `folder_id=eq.${enc(folder.id)}&month=eq.${enc(month)}&select=*`).catch(() => []),
-    state.api.select('schedule_history', `folder_id=eq.${enc(folder.id)}&month=eq.${enc(month)}&select=*&order=saved_at.desc,id.desc&limit=10`).catch(() => []),
-  ]);
+  let schedRows, ruleRows, folderRows, planRows, historyRows;
+  try {
+    [schedRows, ruleRows, folderRows, planRows, historyRows] = await Promise.all([
+      state.api.select('schedules', `folder_id=eq.${enc(folder.id)}&month=eq.${enc(month)}&select=*`),
+      state.api.select('rules', `folder_id=eq.${enc(folder.id)}&select=*`),
+      state.api.select('service_types', `id=eq.${enc(folder.id)}&select=*`),
+      state.api.select('schedule_plans', `folder_id=eq.${enc(folder.id)}&month=eq.${enc(month)}&select=*`).catch(() => []),
+      state.api.select('schedule_history', `folder_id=eq.${enc(folder.id)}&month=eq.${enc(month)}&select=*&order=saved_at.desc,id.desc&limit=10`).catch(() => []),
+    ]);
+  } catch (err) {
+    // A real failure to load the visible month: show a clear, specific error.
+    console.error('schedule load failed', err);
+    state.sched = null;
+    $('#main').innerHTML = errorCard(err);
+    return;
+  }
   if (folderRows && folderRows[0]) Object.assign(folder, folderRows[0]);
   const viewKey = `${folder.id}|${month}`;
   if (state.schedViewKey !== viewKey) {
@@ -286,18 +307,24 @@ async function loadSchedule() {
   // Fetch live Planning Center plans when the month is missing or stale.
   // A saved stale row shows right away with a small "Updating..." hint; a
   // missing row shows the loading message. One guard per folder and month;
-  // never builds a proposal.
-  const planKey = `${folder.id}|${month}`;
-  if (state.planLoadingKey !== planKey) state.planLoadingKey = '';
-  if (state.planUpdatingKey !== planKey) state.planUpdatingKey = '';
-  const planState = planLoadState(planMonth, Date.now());
-  if (needsPlanRefresh(planMonth, Date.now()) && state.planFetchKey !== planKey) {
-    state.planFetchKey = planKey;
-    state.planPrefetchSeen.add(planKey);
-    state.planErrorKey = '';
-    if (planState.loading) state.planLoadingKey = planKey;
-    else state.planUpdatingKey = planKey;
-    setTimeout(() => { fetchMonthPlans(folder, month, planKey); }, 0);
+  // never builds a proposal. A refresh problem is only an inline hint: it
+  // must never break the page.
+  try {
+    const planKey = `${folder.id}|${month}`;
+    if (state.planLoadingKey !== planKey) state.planLoadingKey = '';
+    if (state.planUpdatingKey !== planKey) state.planUpdatingKey = '';
+    const planState = planLoadState(planMonth, Date.now());
+    if (needsPlanRefresh(planMonth, Date.now()) && state.planFetchKey !== planKey) {
+      state.planFetchKey = planKey;
+      state.prefetchSeen.add(planKey);
+      state.planErrorKey = '';
+      state.planErrorDetail = '';
+      if (planState.loading) state.planLoadingKey = planKey;
+      else state.planUpdatingKey = planKey;
+      setTimeout(() => { fetchMonthPlans(folder, month, planKey); }, 0);
+    }
+  } catch (err) {
+    console.error('plan refresh could not start', err);
   }
   const runKey = `${folder.id}|${month}`;
   if (state.run && state.run.key !== runKey && state.run.phase === 'building') state.runToken = (state.runToken || 0) + 1;
@@ -348,30 +375,43 @@ async function callMonthPlans(payload) {
   } catch (e) {
     data = null;
   }
-  if (!data || typeof data !== 'object') return { ok: false };
+  if (!data || typeof data !== 'object') return { ok: false, detail: `http_${res.status}` };
   return data;
 }
 
 // Load the month's plans from Planning Center through the month-plans Edge
 // Function. Updates the box in place; never creates or changes a proposal.
+// Never throws: any failure stays a small inline hint.
 async function fetchMonthPlans(folder, month, key) {
-  const resp = await callMonthPlans({ folderId: folder.id, month });
+  let resp = null;
+  try {
+    resp = await callMonthPlans({ folderId: folder.id, month });
+  } catch (err) {
+    console.error('month-plans call failed', err);
+    resp = { ok: false, not_deployed: true };
+  }
   if (state.planFetchKey === key) state.planFetchKey = '';
   if (state.planLoadingKey === key) state.planLoadingKey = '';
   if (state.planUpdatingKey === key) state.planUpdatingKey = '';
   // The user may have moved to another folder or month while this ran. Never
   // clear or replace that month with the result of the old fetch.
   if (!state.folder || state.folder.id !== folder.id || state.month !== month) return;
-  const result = planRefreshResult(resp, { folderId: folder.id, month });
-  if (result.updated) {
-    state.planMonth = result.planMonth;
-    if (state.sched) state.sched.planMonth = result.planMonth;
-    state.planErrorKey = '';
-  } else if (result.error) {
-    state.planErrorKey = key;
+  try {
+    const result = planRefreshResult(resp, { folderId: folder.id, month });
+    if (result.updated) {
+      state.planMonth = result.planMonth;
+      if (state.sched) state.sched.planMonth = result.planMonth;
+      state.planErrorKey = '';
+      state.planErrorDetail = '';
+    } else if (result.error) {
+      state.planErrorKey = key;
+      state.planErrorDetail = result.busy ? 'busy' : (result.detail || 'failed');
+    }
+    // Missing function or network: keep whatever is saved and show no note.
+    if (!(state.sched && state.sched.dirty)) renderSchedule();
+  } catch (err) {
+    console.error('plan refresh display failed', err);
   }
-  // Missing function or network: keep whatever is saved and show no note.
-  if (!(state.sched && state.sched.dirty)) renderSchedule();
 }
 
 // ---------- Background plan prefetch ----------
@@ -674,7 +714,11 @@ function scheduleCardHtml(s) {
   const planKey = `${folder.id}|${month}`;
   if (state.planLoadingKey === planKey) html += `<p class="hint loading-plans" style="margin:0 0 8px">${esc(LOADING_PLANS_MESSAGE)}</p>`;
   if (state.planUpdatingKey === planKey) html += `<p class="hint updating-plans" style="margin:0 0 8px">${esc(UPDATING_PLANS_MESSAGE)}</p>`;
-  if (state.planErrorKey === planKey) html += `<p class="hint plan-error" style="margin:0 0 8px">${esc(PLANS_FETCH_FAILED_MESSAGE)}</p>`;
+  if (state.planErrorKey === planKey) {
+    const busy = state.planErrorDetail === 'busy';
+    const msg = busy ? PLANS_BUSY_MESSAGE : PLANS_FETCH_FAILED_MESSAGE;
+    html += `<p class="hint plan-error" style="margin:0 0 8px">${esc(msg)}</p>`;
+  }
   if (box.refreshNote) html += `<p class="hint refresh-note" style="margin:0 0 8px">${esc(box.refreshNote)}</p>`;
   if (hasProposal) {
     html += `<p class="hint" style="margin:0 0 8px">Proposal built ${esc(generated)}${s.rulesRow ? ` · rules version ${s.rulesRow.version}` : ''}. Planning Center entries for this month are kept and open slots are filled around them. Nothing is ever written to Planning Center.</p>
@@ -755,6 +799,13 @@ async function callRunFunction(payload) {
   try {
     await state.api.ensureSession();
   } catch (e) {}
+  // Run carries the current AV state: ignore AV when the folder ignores it or
+  // when the "Show AV positions" box is unchecked, so the build leaves AV out.
+  if (payload && payload.action === 'run') {
+    const showAv = !!(state.folder && state.showAv);
+    const ignoreAv = !!(state.folder && (state.folder.ignore_av || !state.showAv));
+    payload = { ...payload, ignoreAv, showAv };
+  }
   const token = (state.api.session && state.api.session.access_token) || '';
   let res;
   try {

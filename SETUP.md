@@ -101,6 +101,8 @@ The **Run** button in the Schedule tab needs one Supabase Edge Function. The pag
    | `SUPABASE_SERVICE_ROLE_KEY` | Provided by Supabase automatically. Server-side only. |
 4. Test: sign in as an editor on your home folder, open the **Schedule** tab, pick a month and press **Run**. You should see "Building…", then the month reloads with a fresh proposal. A month with saved changes asks for confirmation first; the replaced proposal stays under **Previous versions**.
 
+Redeploy `run-schedule` after Round 9: the Run request now also sends the folder's AV state, and the function passes `ignore_av` to the workflow. The function still works if the `ignore_av` column is missing from `service_types`; it then uses the value sent by the page.
+
 To rotate the token later, make a new fine-grained token and run `supabase secrets set GITHUB_TOKEN=... GITHUB_REPO=wvaughansc/worship-scheduler --project-ref <project-ref>` again. No page change is needed.
 
 ## 5c. Live plans on page open (one time): the `month-plans` Edge Function
@@ -113,7 +115,7 @@ The Schedule tab loads a month's Planning Center plans live through a second Edg
    supabase functions deploy month-plans --project-ref <project-ref>
    ```
    (Or in the Supabase dashboard: **Edge Functions -> Deploy a new function** and upload the folder `supabase/functions/month-plans` together with `supabase/functions/_shared`.)
-2. Set the Planning Center secrets on the function. Use the same values as the GitHub Actions secrets `PCO_CLIENT_ID` and `PCO_CLIENT_SECRET` (from `wvaughansc/notion-sync`):
+2. Set the Planning Center secrets on the function. Use the same values as the GitHub Actions secrets `PCO_CLIENT_ID` and `PCO_CLIENT_SECRET` (from `wvaughansc/notion-sync`). Redeploy `month-plans` after Round 9: it now retries Planning Center rate limits and never saves partial plans.
    ```bash
    supabase secrets set PCO_CLIENT_ID=<same value> PCO_CLIENT_SECRET=<same value> --project-ref <project-ref>
    ```
