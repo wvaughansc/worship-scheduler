@@ -11,9 +11,9 @@ jobs:
       - name: Apply round 9 patch
         run: |
           cat .upload/change10.part00 .upload/change10.part01 .upload/change10.part02 | xz -d > round9.patch
-          echo "53c6689eae4a50bbdfb0d5ad3c354ef434b2f0b960e8e3ba6ee0e975339bb1c5  round9.patch" | sha256sum -c -
+          echo "ee6fad089c213a97cc6089fcef1e4c4f866c69cf66f191d6043889d899ea98a2  round9.patch" | sha256sum -c -
           git apply round9.patch
-          rm -f round9.patch .upload/change10.part00 .upload/change10.part01 .upload/change10.part02 .github/workflows/_assemble_change.yml
+          rm -f round9.patch .upload/change10.part00 .upload/change10.part01 .upload/change10.part02
           rmdir .upload 2>/dev/null || true
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
