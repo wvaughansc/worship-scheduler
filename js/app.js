@@ -44,6 +44,11 @@ import {
   UPDATING_PLANS_MESSAGE,
   PLANS_FETCH_FAILED_MESSAGE,
   PLANS_BUSY_MESSAGE,
+  PUSH_EMPTY_MESSAGE,
+  pushGuard,
+  pushConfirmMessage,
+  pushCounts,
+  pushStateView,
   PLAN_PREFETCH_MAX_IN_FLIGHT,
   needsPlanRefresh,
   planLoadState,
@@ -103,6 +108,8 @@ const state = {
   schedMode: 'proposed',
   schedViewKey: '',
   showAv: true,
+  pushKey: '',
+  pushResult: null,
 };
 
 let toastTimer = null;
@@ -685,18 +692,55 @@ function scheduleTableViewHtml(s, view) {
     html += `<div id="scheduleTableBox">${scheduleTableHtml(model, s)}</div>`;
     return html;
   }
+  const key = `${state.folder.id}|${state.month}`;
+  const pushing = state.pushKey === key;
+  const guard = s.row ? pushGuard(state.allow, state.folder.id, (state.allFolders && state.allFolders.length) ? state.allFolders : allowedFolders()) : null;
   html += `<p class="hint">Each column is one plan in Planning Center, in date order. Dropdown changes re-check the rules and workload live. Blank = unfilled. Changes are saved only when you press Save changes.</p>
       <div class="toolbar">
         ${editable ? '<button class="btn" type="button" data-action="save-schedule">Save changes</button>' : ''}
+        ${editable && s.row && guard && guard.allowed ? `<button class="btn" type="button" data-action="push-pco" ${pushing ? 'disabled' : ''}>${pushing ? 'Pushing…' : 'Push to PCO'}</button>` : ''}
         <button class="btn secondary" type="button" data-action="copy-table">Copy table</button>
         ${editable && s.row && s.row.manual_edits ? '<button class="btn secondary" type="button" data-action="reset-schedule">Reset to proposal</button>' : ''}
+        ${editable && s.row ? `<button class="btn small danger" type="button" data-action="delete-proposal" ${pushing ? 'disabled' : ''}>Delete proposal</button>` : ''}
         <span class="hint" id="editNote" style="margin:0">${s.row && s.row.manual_edits ? 'Showing saved edits.' : 'Showing the generated proposal.'}</span>
       </div>
+      ${editable && s.row && guard && !guard.allowed ? `<p class="hint" style="margin:0 0 8px">${esc(guard.message)}</p>` : ''}
       <div id="scheduleTableBox">${scheduleTableHtml(model, s)}</div>
       <details style="margin-top:10px">
         <summary style="cursor:pointer;color:var(--navy);font-weight:600">Copy-ready table</summary>
         <textarea class="copy-area mono" id="copyArea" readonly>${esc(scheduleToText(s.data, s.schedule))}</textarea>
       </details>`;
+  return html;
+}
+
+function pushedNoteHtml(row) {
+  if (!row || !row.pushed_at) return '';
+  const when = new Date(row.pushed_at).toLocaleString('en-US', { timeZone: 'America/New_York' });
+  const sum = row.push_summary && typeof row.push_summary === 'object' ? row.push_summary : null;
+  let counts = '';
+  if (sum) {
+    const skipped = Number.isFinite(Number(sum.skipped)) ? Number(sum.skipped) : (Array.isArray(sum.failed) ? sum.failed.length : 0);
+    counts = ` Added ${Number(sum.added) || 0}, already there ${Number(sum.already) || 0}, skipped ${skipped}.`;
+  }
+  return `<p class="hint pushed-note" style="margin:0 0 8px">Pushed to Planning Center ${esc(when)}.${esc(counts)}</p>`;
+}
+
+function pushResultHtml(resp) {
+  const v = pushStateView(resp);
+  const cls = v.ok ? 'banner ok' : 'banner bad';
+  let html = `<div class="${cls}" role="status"><strong>${esc(v.message)}</strong>`;
+  if (!v.ok && (v.added || v.already)) {
+    html += `<div class="small" style="margin-top:4px">Before it stopped: added ${v.added}, already there ${v.already}.</div>`;
+  }
+  if (v.failed.length) {
+    html += '<ul class="viol" style="margin-top:6px">';
+    for (const f of v.failed) {
+      const where = [f.name, f.position, f.date].filter(Boolean).join(' · ');
+      html += `<li>${esc(where)}: ${esc(f.reason || 'Could not be added.')}</li>`;
+    }
+    html += '</ul>';
+  }
+  html += '</div>';
   return html;
 }
 
@@ -721,12 +765,16 @@ function scheduleCardHtml(s) {
   }
   if (box.refreshNote) html += `<p class="hint refresh-note" style="margin:0 0 8px">${esc(box.refreshNote)}</p>`;
   if (hasProposal) {
-    html += `<p class="hint" style="margin:0 0 8px">Proposal built ${esc(generated)}${s.rulesRow ? ` · rules version ${s.rulesRow.version}` : ''}. Planning Center entries for this month are kept and open slots are filled around them. Nothing is ever written to Planning Center.</p>
-      <div id="bannerBox">${bannerForSummary(summary)}</div>`;
+    html += `<p class="hint" style="margin:0 0 8px">Proposal built ${esc(generated)}${s.rulesRow ? ` · rules version ${s.rulesRow.version}` : ''}. Planning Center entries for this month are kept and open slots are filled around them. Push to PCO adds these people to Planning Center; it does not send request emails.</p>`;
+    html += pushedNoteHtml(s.row);
+    html += `<div id="bannerBox">${bannerForSummary(summary)}</div>`;
   } else {
     html += `<p class="hint" style="margin:0 0 8px">${esc(box.note)}. No proposal yet for ${esc(folder.name)} — ${esc(monthLabel(month))}. ${editable ? 'Press Run to build one from current Planning Center data and rules.' : 'A leader with edit access can build one.'}</p>`;
   }
   html += scheduleTableViewHtml(s, view);
+  if (hasProposal && state.pushResult && state.pushResult.key === planKey) {
+    html += `<div id="pushResultBox" class="push-result">${pushResultHtml(state.pushResult.resp)}</div>`;
+  }
   if (!hasProposal) {
     html += '<div class="toolbar"><button class="btn secondary" type="button" data-action="go-rules">Open rules for this folder</button></div>';
   }
@@ -749,7 +797,7 @@ function scheduleCardHtml(s) {
     </section>`;
   }
   html += previousVersionsHtml();
-  html += '<footer class="page-foot">Read-only toward Planning Center. Enter the final schedule in Planning Center by hand.</footer>';
+  html += '<footer class="page-foot">Planning Center is only changed when an editor presses Push to PCO. Request emails are sent from Planning Center.</footer>';
   return html;
 }
 
@@ -793,6 +841,36 @@ function updateRunUi() {
     btn.disabled = busy;
     btn.textContent = busy ? 'Building…' : 'Run';
   }
+}
+
+async function callPushFunction(payload) {
+  try {
+    await state.api.ensureSession();
+  } catch (e) {}
+  const token = (state.api.session && state.api.session.access_token) || '';
+  let res;
+  try {
+    res = await fetch(`${CONFIG.SUPABASE_URL}/functions/v1/push-pco`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        apikey: CONFIG.SUPABASE_ANON_KEY,
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(payload),
+    });
+  } catch (e) {
+    return { ok: false, not_deployed: true };
+  }
+  if (res.status === 404) return { ok: false, not_deployed: true };
+  let data = null;
+  try {
+    data = await res.json();
+  } catch (e) {
+    data = null;
+  }
+  if (!data || typeof data !== 'object') return { ok: false };
+  return data;
 }
 
 async function callRunFunction(payload) {
@@ -882,7 +960,7 @@ async function pollRun(token, key, runId) {
 function bannerForSummary(summary) {
   if (summary.critical) return `<div class="banner bad">${summary.critical} critical item${summary.critical === 1 ? '' : 's'} must be fixed before entering the schedule. ${summary.attention} attention item${summary.attention === 1 ? '' : 's'}.</div>`;
   if (summary.attention) return `<div class="banner warn">${summary.attention} item${summary.attention === 1 ? '' : 's'} need review before entering the schedule.</div>`;
-  return '<div class="banner ok">No critical or attention items. Review the schedule, then enter it in Planning Center by hand.</div>';
+  return '<div class="banner ok">No critical or attention items. Review the schedule, then save it or push it to Planning Center.</div>';
 }
 
 function updateScheduleResults() {
@@ -1606,6 +1684,59 @@ async function onClick(e) {
       await state.api.update('schedules', `folder_id=eq.${enc(state.folder.id)}&month=eq.${enc(state.month)}`, { manual_edits: null });
       await loadSchedule();
       toast('Reset to the generated proposal.');
+      return;
+    }
+    if (action === 'delete-proposal') {
+      const s = state.sched;
+      if (!canEdit() || !s || !s.row) return;
+      if (!confirm('Delete this proposal?')) return;
+      await state.api.delete('schedules', `folder_id=eq.${enc(state.folder.id)}&month=eq.${enc(state.month)}`);
+      state.pushResult = null;
+      await loadSchedule();
+      toast('Proposal deleted. Planning Center was not changed.');
+      return;
+    }
+    if (action === 'push-pco') {
+      const s = state.sched;
+      if (!canEdit() || !s || !s.row) return;
+      const key = `${state.folder.id}|${state.month}`;
+      if (state.pushKey === key) return;
+      const guard = pushGuard(state.allow, state.folder.id, (state.allFolders && state.allFolders.length) ? state.allFolders : allowedFolders());
+      if (!guard.allowed) {
+        toast(guard.message || 'Only your home campus can be pushed to Planning Center.', 'bad');
+        return;
+      }
+      const counts = pushCounts(s.data, s.schedule);
+      if (!counts.people) {
+        toast(PUSH_EMPTY_MESSAGE, 'bad');
+        return;
+      }
+      if (!confirm(pushConfirmMessage({ people: counts.people, plans: counts.plans, campus: guard.campus }))) return;
+      state.pushKey = key;
+      state.pushResult = null;
+      renderSchedule();
+      try {
+        if (s.dirty) {
+          await state.api.update('schedules', `folder_id=eq.${enc(state.folder.id)}&month=eq.${enc(state.month)}`, {
+            manual_edits: clone(s.schedule),
+            updated_at: new Date().toISOString(),
+          });
+          s.row.manual_edits = clone(s.schedule);
+          s.dirty = false;
+        }
+        const resp = await callPushFunction({ folderId: state.folder.id, month: state.month });
+        state.pushKey = '';
+        state.pushResult = { key, resp };
+        if (key === `${state.folder.id}|${state.month}`) await loadSchedule();
+        const view = pushStateView(resp);
+        toast(view.message, view.ok ? '' : 'bad');
+      } catch (err) {
+        console.error('push to Planning Center failed', err);
+        state.pushKey = '';
+        state.pushResult = { key, resp: { ok: false } };
+        if (key === `${state.folder.id}|${state.month}`) renderSchedule();
+        toast('Could not push the proposal to Planning Center. Try again in a minute.', 'bad');
+      }
       return;
     }
 

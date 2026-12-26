@@ -131,6 +131,25 @@ The Schedule tab loads a month's Planning Center plans live through a second Edg
 
 To rotate the Planning Center secret later, run `supabase secrets set PCO_CLIENT_ID=... PCO_CLIENT_SECRET=... --project-ref <project-ref>` again and update the GitHub Actions secret too. No page change is needed.
 
+## 5d. Push to Planning Center (one time): the `push-pco` Edge Function
+
+The **Push to PCO** button on a saved proposal needs a third Edge Function, `push-pco`. Without it the page still works and Push to PCO shows "Pushing to Planning Center is not set up yet. Ask your admin to check setup." This is the only function that writes to Planning Center.
+
+1. Run `sql/schema.sql` again in the Supabase SQL Editor (safe to run more than once). It adds `pushed_at` and `push_summary` to `schedules` and the service role grants the function needs.
+2. Deploy the function. In a terminal on your computer (Supabase CLI installed and signed in):
+   ```bash
+   cd <this repo folder>
+   supabase functions deploy push-pco --project-ref <project-ref>
+   ```
+   (Or in the Supabase dashboard: **Edge Functions -> Deploy a new function**, name it `push-pco`, and paste the single file `supabase/functions/push-pco/standalone.ts`.)
+3. Secrets: use the **same** `PCO_CLIENT_ID` and `PCO_CLIENT_SECRET` that `month-plans` already has (step 5c). No new secret is needed. `SUPABASE_URL`, `SUPABASE_ANON_KEY` and `SUPABASE_SERVICE_ROLE_KEY` are provided by Supabase automatically. A Planning Center Personal Access Token acts as the user who created it, so that user must have scheduling permission in Planning Center for the Greer service type. If Push to PCO says "Planning Center did not allow the change", create a Personal Access Token from a Planning Center user who can schedule teams in Services, then update the secrets:
+   ```bash
+   supabase secrets set PCO_CLIENT_ID=<new value> PCO_CLIENT_SECRET=<new value> --project-ref <project-ref>
+   ```
+   (Update the GitHub Actions secrets too, so sync and month-plans keep working.)
+4. Test: sign in as an editor on your home folder, open a month with a saved proposal, make any changes and press **Save changes**, then press **Push to PCO**. Confirm the prompt. The result box shows added, already there and skipped with names and reasons; the proposal then shows "Pushed to Planning Center" with the date and time. Pushing never sends request emails: open Planning Center and send the scheduling emails there.
+5. Guard rails: only editors can push, and only to a folder on the same campus as their home folder (Greer). **Delete proposal** needs no function; it deletes the saved proposal row with the editor's own sign-in.
+
 ## 6. Turn on GitHub Pages
 
 1. Repo `wvaughansc/worship-scheduler` -> **Settings -> Pages**.
@@ -172,5 +191,5 @@ To rotate the Planning Center secret later, run `supabase secrets set PCO_CLIENT
 
 - The scheduled run on the 20th refreshes next month's Planning Center data and plans for every enabled folder. It does not build proposals; a leader presses **Run** when they want one.
 - Normal page views fetch the month's plans live through `month-plans` (cached up to 10 minutes in `schedule_plans`). The workflow is still needed for folder data, rules and past months.
-- The Action never writes to Planning Center. The page never writes to Planning Center.
+- The Action never writes to Planning Center. The page and functions only write to Planning Center through the **Push to PCO** button and the `push-pco` Edge Function (adds people to plan positions with a prepared notification; no emails are sent).
 - To rotate the Supabase service role key, update the `SUPABASE_SERVICE_ROLE_KEY` secret and the anon key in `js/config.js` if you also rotate the anon key.

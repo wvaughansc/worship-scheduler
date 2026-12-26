@@ -96,6 +96,11 @@ create table if not exists public.schedules (
   primary key (folder_id, month)
 );
 
+-- Push to Planning Center marker: when a proposal was last pushed and a short
+-- summary of what happened. NULL until an editor presses Push to PCO.
+alter table public.schedules add column if not exists pushed_at timestamptz;
+alter table public.schedules add column if not exists push_summary jsonb;
+
 -- Planning Center plans for each folder and month, so the app can show what
 -- Planning Center already has even before a proposal is built.
 create table if not exists public.schedule_plans (
@@ -398,8 +403,11 @@ grant select, insert, update, delete on public.service_types, public.allowlist, 
 grant usage, select on all sequences in schema public to authenticated;
 
 -- The service role reads the allowlist and upserts schedule_plans from Edge Functions.
+-- push-pco reads service_types and schedules and marks a proposal as pushed.
 grant usage on schema public to service_role;
 grant select on public.allowlist to service_role;
+grant select on public.service_types to service_role;
+grant select, update on public.schedules to service_role;
 grant select, insert, update, delete on public.schedule_plans to service_role;
 
 -- ---------- First allowlist entry ----------

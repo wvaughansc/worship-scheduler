@@ -12,6 +12,13 @@ export const RUN_NOT_SETUP_MESSAGE =
   'Building from the page is not set up yet. Ask your admin to check setup.';
 export const RUN_FAILED_MESSAGE = 'Could not build the schedule. Try again in a minute.';
 export const RUN_FORBIDDEN_MESSAGE = 'Only an editor for this folder can build the schedule.';
+export const PUSH_NOT_SETUP_MESSAGE = 'Pushing to Planning Center is not set up yet. Ask your admin to check setup.';
+export const PUSH_FAILED_MESSAGE = 'Could not push the proposal to Planning Center. Try again in a minute.';
+export const PUSH_FORBIDDEN_MESSAGE = 'Only an editor for this folder can push it to Planning Center.';
+export const PUSH_WRONG_CAMPUS_MESSAGE = 'Only your home campus can be pushed to Planning Center. Enter other campuses in Planning Center by hand.';
+export const PUSH_NO_PROPOSAL_MESSAGE = 'There is no saved proposal for this month.';
+export const PUSH_EMPTY_MESSAGE = 'This proposal has no people to push.';
+export const PUSH_WRITE_REFUSED_MESSAGE = 'Planning Center did not allow the change. Ask your admin to check the Planning Center connection.';
 export const PCO_NOTE = 'Existing plan in Planning Center';
 export const AV_HIDDEN_NOTE = 'AV positions hidden for this folder.';
 export const NOT_REFRESHED_NOTE = 'This month has not been refreshed from Planning Center recently.';
@@ -407,4 +414,124 @@ export function runStateView(resp) {
     return { phase: 'building', message: 'Building… this can take a minute.', done: false };
   }
   return { phase: 'building', message: 'Building…', done: false };
+}
+
+// ---------- Push to Planning Center ----------
+
+// Campus name for a folder row: admin override, then Planning Center campus,
+// then the top folder path segment, then the service type name prefix.
+// Same rule as the push-pco function core, so both sides agree.
+export function folderCampusLabel(folder) {
+  if (!folder) return '';
+  const override = collapse(folder.campus);
+  if (override) return override;
+  const pco = collapse(folder.pco_campus);
+  if (pco) return pco;
+  const path = collapse(folder.folder_path);
+  if (path) {
+    const first = collapse(path.split('/')[0]);
+    if (first) return first;
+  }
+  const name = collapse(folder.name);
+  if (!name) return '';
+  const firstSpace = name.indexOf(' ');
+  if (firstSpace === -1) return name;
+  const prefix = name.slice(0, firstSpace);
+  return /^[a-z][a-z.'-]+$/i.test(prefix) ? prefix : name;
+}
+
+// Only the leader's home campus can be pushed, and only by an editor who can
+// edit this folder. Returns { allowed, code, message, campus }.
+export function pushGuard(allow, folderId, folders = []) {
+  const list = Array.isArray(folders) ? folders : [];
+  if (!allow || !allow.active || allow.role !== 'editor') {
+    return { allowed: false, code: 'forbidden', message: PUSH_FORBIDDEN_MESSAGE, campus: '' };
+  }
+  if (!canRunBuild(allow, folderId, list)) {
+    return { allowed: false, code: 'forbidden', message: PUSH_FORBIDDEN_MESSAGE, campus: '' };
+  }
+  const ids = Array.isArray(allow.folders) ? allow.folders : [];
+  const visible = allow.is_admin ? list : list.filter((f) => f && ids.includes(f.id));
+  const homeId = allow.home_folder && visible.some((f) => f && f.id === allow.home_folder)
+    ? allow.home_folder
+    : (((visible.find((f) => f && f.enabled) || visible[0]) || {}).id || '');
+  const homeRow = visible.find((f) => f && f.id === homeId) || null;
+  const folder = list.find((f) => f && f.id === folderId) || null;
+  const homeCampus = collapse(folderCampusLabel(homeRow)).toLowerCase();
+  const targetCampus = collapse(folderCampusLabel(folder)).toLowerCase();
+  if (!homeCampus || !targetCampus || homeCampus !== targetCampus) {
+    return { allowed: false, code: 'wrong_campus', message: PUSH_WRONG_CAMPUS_MESSAGE, campus: collapse(folderCampusLabel(homeRow)) };
+  }
+  return { allowed: true, code: '', message: '', campus: collapse(folderCampusLabel(folder)) };
+}
+
+// One entry per person slot in a proposal, in plan date order. Shadow
+// positions and blank names are left out. Same rule as the push-pco core.
+export function proposalAssignments(proposal, scheduleOverride) {
+  const rows = Array.isArray(proposal && proposal.rows) ? proposal.rows : [];
+  const schedule = scheduleOverride != null
+    ? scheduleOverride
+    : ((proposal && proposal.schedule && typeof proposal.schedule === 'object') ? proposal.schedule : {});
+  const out = [];
+  for (const row of rows) {
+    const planId = String((row && (row.planId || row.id || row.key)) || '').trim();
+    const key = String((row && (row.key || row.planId || row.id)) || '').trim();
+    if (!planId || !key) continue;
+    const slots = (schedule && schedule[key]) || {};
+    for (const [position, raw] of Object.entries(slots)) {
+      const pos = collapse(position);
+      if (!pos || isShadowPosition(pos)) continue;
+      const names = Array.isArray(raw) ? raw : [];
+      for (const n of names) {
+        const name = collapse(n);
+        if (!name) continue;
+        out.push({ planId, date: String((row && row.date) || ''), key, position: pos, name });
+      }
+    }
+  }
+  return out;
+}
+
+// Counts for the push confirmation: people slots and plans that get someone.
+export function pushCounts(proposal, scheduleOverride) {
+  const list = proposalAssignments(proposal, scheduleOverride);
+  return { people: list.length, plans: new Set(list.map((a) => a.planId)).size };
+}
+
+// Confirmation text before a push. Example:
+// "Push 24 people to 3 Greer plans? Requests will still need to go out from Planning Center."
+export function pushConfirmMessage({ people, plans, campus } = {}) {
+  const p = Math.max(0, Number(people) || 0);
+  const n = Math.max(0, Number(plans) || 0);
+  const c = collapse(campus) || 'home campus';
+  return `Push ${p} ${p === 1 ? 'person' : 'people'} to ${n} ${c} ${n === 1 ? 'plan' : 'plans'}? Requests will still need to go out from Planning Center.`;
+}
+
+// Plain summary after a push: added, already there, skipped.
+export function pushSummaryMessage(added, already, skipped) {
+  const a = Math.max(0, Number(added) || 0);
+  const b = Math.max(0, Number(already) || 0);
+  const s = Math.max(0, Number(skipped) || 0);
+  return `Added ${a} ${a === 1 ? 'person' : 'people'}. ${b} already there. ${s} skipped.`;
+}
+
+// Map the push-pco function response to plain words and a short result.
+export function pushStateView(resp) {
+  const failed = Array.isArray(resp && resp.failed) ? resp.failed.filter(Boolean) : [];
+  if (!resp || resp.not_deployed || resp.code === 'not_set_up') {
+    return { ok: false, message: PUSH_NOT_SETUP_MESSAGE, added: 0, already: 0, failed, pushedAt: '' };
+  }
+  const added = Math.max(0, Number(resp.added) || 0);
+  const already = Math.max(0, Number(resp.already) || 0);
+  const pushedAt = String(resp.pushed_at || '');
+  if (!resp.ok) {
+    let message = PUSH_FAILED_MESSAGE;
+    if (resp.code === 'forbidden') message = PUSH_FORBIDDEN_MESSAGE;
+    else if (resp.code === 'wrong_campus') message = PUSH_WRONG_CAMPUS_MESSAGE;
+    else if (resp.code === 'no_proposal') message = PUSH_NO_PROPOSAL_MESSAGE;
+    else if (resp.code === 'empty') message = PUSH_EMPTY_MESSAGE;
+    else if (resp.code === 'write_forbidden') message = PUSH_WRITE_REFUSED_MESSAGE;
+    return { ok: false, message, added, already, failed, pushedAt };
+  }
+  return { ok: true, message: pushSummaryMessage(added, already, failed.length), added, already, failed, pushedAt };
 }
