@@ -81,6 +81,19 @@ import {
   positionsFromPlans,
 } from '../engine/categories.js';
 import { teamPeople, splitRulePeople, searchPeople, teamNote } from '../engine/rules-view.js';
+import {
+  ACTION_MAYBE_FINISHED_MESSAGE,
+  ACTION_STILL_WORKING_NOTE,
+  baselineFromRow,
+  busyMessage,
+  busyNote,
+  clearRunningAction,
+  createActionRecord,
+  readRunningAction,
+  recoveryDecision,
+  recoveredRunView,
+  writeRunningAction,
+} from '../engine/action-overlay.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
@@ -127,6 +140,8 @@ const state = {
   positionCategories: {},
   pushKey: '',
   pushResult: null,
+  busy: null,
+  recovering: false,
 };
 
 let toastTimer = null;
@@ -136,6 +151,82 @@ function toast(msg, kind = '') {
   el.className = 'toast' + (kind === 'bad' ? ' bad' : '');
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => el.classList.add('hidden'), 4200);
+}
+
+// ---------- Busy mask and saved running action ----------
+
+let overlayTimer = null;
+function overlayStorage() {
+  try { return window.localStorage; } catch (e) { return null; }
+}
+
+// Show the full-page mask at once. kind is busy, done, error or info.
+function showOverlay({ kind = 'busy', message = '', note = '', closable = false, autoHide = 0 } = {}) {
+  const el = $('#busyOverlay');
+  if (!el) return;
+  clearTimeout(overlayTimer);
+  el.className = 'busy-overlay' + (kind === 'busy' ? '' : ` ${kind}`);
+  el.setAttribute('aria-hidden', 'false');
+  const text = $('#busyText');
+  if (text) text.textContent = message;
+  const noteEl = $('#busyNote');
+  if (noteEl) {
+    noteEl.textContent = note || '';
+    noteEl.classList.toggle('hidden', !note);
+  }
+  const close = $('#busyClose');
+  if (close) {
+    close.classList.toggle('hidden', !closable);
+    close.onclick = closable ? () => hideOverlay() : null;
+  }
+  if (autoHide > 0) overlayTimer = setTimeout(() => hideOverlay(), autoHide);
+}
+
+function hideOverlay() {
+  clearTimeout(overlayTimer);
+  const el = $('#busyOverlay');
+  if (!el) return;
+  el.className = 'busy-overlay hidden';
+  el.setAttribute('aria-hidden', 'true');
+}
+
+function showBusyOverlay(record, options = {}) {
+  const message = options.message || busyMessage(record.action, { phase: record.phase, people: record.people, recover: !!options.recovering });
+  const note = options.note != null ? options.note : busyNote(record.action, { phase: record.phase, recover: !!options.recovering });
+  showOverlay({ kind: 'busy', message, note });
+}
+
+// A clear finish or error message after the action ends. Errors and the
+// "may have finished" note wait for the leader to close them; a normal finish
+// fades away by itself.
+function showFinishOverlay(message, kind = 'done') {
+  if (kind === 'error') {
+    showOverlay({ kind: 'error', message, note: 'Read the message on the page, then try again.', closable: true, autoHide: 8000 });
+  } else if (kind === 'info') {
+    showOverlay({ kind: 'info', message, note: 'Check the proposal before you try again.', closable: true });
+  } else {
+    showOverlay({ kind: 'done', message, autoHide: 1700 });
+  }
+}
+
+// Save the running flag before a request goes out, and update it as the step changes.
+function putBusy(record) {
+  if (!record) return;
+  state.busy = record;
+  writeRunningAction(overlayStorage(), record);
+  showBusyOverlay(record);
+}
+
+function replaceBusy(patch) {
+  if (!state.busy) return;
+  state.busy = { ...state.busy, ...patch };
+  writeRunningAction(overlayStorage(), state.busy);
+  showBusyOverlay(state.busy);
+}
+
+function clearBusy() {
+  state.busy = null;
+  clearRunningAction(overlayStorage());
 }
 
 function gate(html) {
@@ -249,6 +340,10 @@ function initShell() {
     main.addEventListener('click', onClick);
     main.addEventListener('change', onChange);
     main.addEventListener('input', onInput);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') recoverRunningAction();
+    });
+    window.addEventListener('pageshow', () => recoverRunningAction());
   }
   renderHeader();
 }
@@ -669,7 +764,8 @@ function recommendationHtml(s) {
 
 function scheduleControlsHtml() {
   const editable = canEdit();
-  const busy = !!(state.run && state.run.phase === 'building' && state.run.key === `${state.folder.id}|${state.month}`);
+  const running = !!(state.run && state.run.phase === 'building' && state.run.key === `${state.folder.id}|${state.month}`);
+  const busy = running || !!state.busy;
   const chosen = monthLabel(state.month);
   const pastWarning = monthPastWarning(state.month);
   const minMonth = currentMonth();
@@ -678,7 +774,7 @@ function scheduleControlsHtml() {
       <div class="toolbar sched-controls">
         <label class="picker"><span>Month</span><input type="month" id="monthInput" value="${esc(state.month)}" min="${esc(minMonth)}" data-change="schedule-month" aria-label="Month"></label>
         <strong class="month-chosen" id="monthChosen" aria-live="polite">${esc(chosen)}</strong>
-        ${editable ? `<button class="btn" type="button" id="runBtn" data-action="run-schedule" ${busy ? 'disabled' : ''}>${busy ? 'Building…' : 'Run'}</button>` : ''}
+        ${editable ? `<button class="btn" type="button" id="runBtn" data-action="run-schedule" ${busy ? 'disabled' : ''}>${running ? 'Building…' : 'Run'}</button>` : ''}
         <span class="run-status" id="runStatus" role="status"></span>
       </div>
       ${pastWarning ? `<p class="banner bad month-past" id="monthPastWarning" role="status" style="margin:0 0 8px">${esc(pastWarning)}</p>` : ''}
@@ -726,16 +822,17 @@ function scheduleTableViewHtml(s, view) {
   }
   const key = `${state.folder.id}|${state.month}`;
   const pushing = state.pushKey === key;
+  const locked = pushing || !!state.busy;
   const guard = s.row ? pushGuard(state.allow, state.folder.id, (state.allFolders && state.allFolders.length) ? state.allFolders : allowedFolders()) : null;
   const undoList = (s.row && s.row.push_summary && Array.isArray(s.row.push_summary.added_members)) ? s.row.push_summary.added_members : [];
   html += `<p class="hint">Each column is one plan in Planning Center, in date order. Dropdown changes re-check the rules and workload live. Blank = unfilled. Changes are saved only when you press Save changes.</p>
       <div class="toolbar">
-        ${editable ? '<button class="btn" type="button" data-action="save-schedule">Save changes</button>' : ''}
-        ${editable && s.row && guard && guard.allowed ? `<button class="btn" type="button" data-action="push-pco" ${pushing ? 'disabled' : ''}>${pushing ? 'Pushing…' : 'Push to PCO'}</button>` : ''}
-        ${editable && s.row && guard && guard.allowed && undoList.length ? `<button class="btn secondary" type="button" data-action="undo-push" ${pushing ? 'disabled' : ''}>Undo push</button>` : ''}
+        ${editable ? `<button class="btn" type="button" data-action="save-schedule" ${locked ? 'disabled' : ''}>Save changes</button>` : ''}
+        ${editable && s.row && guard && guard.allowed ? `<button class="btn" type="button" data-action="push-pco" ${locked ? 'disabled' : ''}>${pushing ? 'Pushing…' : 'Push to PCO'}</button>` : ''}
+        ${editable && s.row && guard && guard.allowed && undoList.length ? `<button class="btn secondary" type="button" data-action="undo-push" ${locked ? 'disabled' : ''}>Undo push</button>` : ''}
         <button class="btn secondary" type="button" data-action="copy-table">Copy table</button>
-        ${editable && s.row && s.row.manual_edits ? '<button class="btn secondary" type="button" data-action="reset-schedule">Reset to proposal</button>' : ''}
-        ${editable && s.row ? `<button class="btn small danger" type="button" data-action="delete-proposal" ${pushing ? 'disabled' : ''}>Delete proposal</button>` : ''}
+        ${editable && s.row && s.row.manual_edits ? `<button class="btn secondary" type="button" data-action="reset-schedule" ${locked ? 'disabled' : ''}>Reset to proposal</button>` : ''}
+        ${editable && s.row ? `<button class="btn small danger" type="button" data-action="delete-proposal" ${locked ? 'disabled' : ''}>Delete proposal</button>` : ''}
         <span class="hint" id="editNote" style="margin:0">${s.row && s.row.manual_edits ? 'Showing saved edits.' : 'Showing the generated proposal.'}</span>
       </div>
       ${editable && s.row && guard && !guard.allowed ? `<p class="hint" style="margin:0 0 8px">${esc(guard.message)}</p>` : ''}
@@ -766,6 +863,14 @@ function pushResultHtml(resp) {
   let html = `<div class="${cls}" role="status"><strong>${esc(v.message)}</strong>`;
   if (!v.ok && (v.added || v.already)) {
     html += `<div class="small" style="margin-top:4px">Before it stopped: added ${v.added}, already there ${v.already}.</div>`;
+  }
+  if (v.addedMembers && v.addedMembers.length) {
+    html += '<ul class="viol" style="margin-top:6px">';
+    for (const m of v.addedMembers) {
+      const where = [m.name, m.position, m.date].filter(Boolean).join(' · ');
+      html += `<li>Added: ${esc(where)}</li>`;
+    }
+    html += '</ul>';
   }
   if (v.failed.length) {
     html += '<ul class="viol" style="margin-top:6px">';
@@ -936,16 +1041,17 @@ function updateRunUi() {
   const btn = $('#runBtn');
   if (!box && !btn) return;
   const run = state.run && state.run.key === `${state.folder.id}|${state.month}` ? state.run : null;
+  const anyBusy = !!state.busy;
   if (!run) {
     if (box) box.innerHTML = '';
-    if (btn) { btn.disabled = false; btn.textContent = 'Run'; }
+    if (btn) { btn.disabled = anyBusy; btn.textContent = 'Run'; }
     return;
   }
   const cls = run.phase === 'error' ? 'err-text' : run.phase === 'done' ? 'ok-text' : 'muted';
   if (box) box.innerHTML = `<span class="${cls}">${esc(run.message || '')}</span>`;
   if (btn) {
     const busy = run.phase === 'building';
-    btn.disabled = busy;
+    btn.disabled = busy || anyBusy;
     btn.textContent = busy ? 'Building…' : 'Run';
   }
 }
@@ -1021,19 +1127,49 @@ async function startRun() {
   const key = `${state.folder.id}|${state.month}`;
   const token = (state.runToken || 0) + 1;
   state.runToken = token;
-  state.run = { key, phase: 'building', message: 'Building…', runId: null };
-  updateRunUi();
+  const record = createActionRecord({
+    action: 'run',
+    phase: 'building',
+    folderId: state.folder.id,
+    folderName: state.folder.name,
+    month: state.month,
+    startedAt: Date.now(),
+    baseline: baselineFromRow(state.sched && state.sched.row),
+  });
+  state.run = { key, phase: 'building', message: busyMessage('run'), runId: null };
+  putBusy(record);
+  renderSchedule();
   const resp = await callRunFunction({ action: 'run', folderId: state.folder.id, month: state.month });
   if (state.runToken !== token) return;
   const view = runStateView(resp.ok ? { ...resp, state: resp.state || (resp.runId ? 'queued' : '') } : resp);
-  if (view.phase !== 'building') {
-    state.run = { key, phase: view.phase, message: view.message, runId: resp.runId || null };
+  if (view.phase === 'building') {
+    state.run = { key, phase: 'building', message: view.message, runId: resp.runId || null };
+    replaceBusy({ phase: 'building', runId: resp.runId || '' });
     updateRunUi();
+    if (state.run.runId) {
+      pollRun(token, key, state.run.runId);
+    } else {
+      clearBusy();
+      state.run = { key, phase: 'error', message: RUN_FAILED_MESSAGE, runId: null };
+      updateRunUi();
+      showFinishOverlay(RUN_FAILED_MESSAGE, 'error');
+      toast(RUN_FAILED_MESSAGE, 'bad');
+    }
     return;
   }
-  state.run = { key, phase: 'building', message: view.message, runId: resp.runId || null };
+  clearBusy();
+  if (view.phase === 'done') {
+    state.run = { key, phase: 'done', message: view.message || 'Schedule built.', runId: resp.runId || null };
+    if (key === `${state.folder.id}|${state.month}`) await loadSchedule();
+    updateRunUi();
+    showFinishOverlay(state.run.message, 'done');
+    toast(state.run.message);
+    return;
+  }
+  state.run = { key, phase: 'error', message: view.message || RUN_FAILED_MESSAGE, runId: resp.runId || null };
   updateRunUi();
-  if (state.run.runId) pollRun(token, key, state.run.runId);
+  showFinishOverlay(state.run.message, 'error');
+  toast(state.run.message, 'bad');
 }
 
 async function pollRun(token, key, runId) {
@@ -1046,20 +1182,113 @@ async function pollRun(token, key, runId) {
     const view = runStateView(resp);
     if (view.phase === 'building') {
       state.run = { ...(state.run || {}), key, phase: 'building', message: view.message, runId };
+      replaceBusy({ phase: 'building', runId });
       updateRunUi();
       continue;
     }
+    clearBusy();
     if (view.phase === 'done') {
       state.run = { key, phase: 'done', message: view.message || 'Schedule built.', runId };
       if (key === `${state.folder.id}|${state.month}`) await loadSchedule();
+      updateRunUi();
+      showFinishOverlay(state.run.message, 'done');
+      toast(state.run.message);
       return;
     }
     state.run = { key, phase: 'error', message: view.message || RUN_FAILED_MESSAGE, runId };
     updateRunUi();
+    showFinishOverlay(state.run.message, 'error');
+    toast(state.run.message, 'bad');
     return;
   }
   if (state.runToken === token) {
+    clearBusy();
     state.run = { ...(state.run || {}), key, phase: 'error', message: 'The build is taking too long. Try again in a few minutes.', runId };
+    updateRunUi();
+    showFinishOverlay(state.run.message, 'error');
+    toast(state.run.message, 'bad');
+  }
+}
+
+// ---------- Recover a Run, Push or Undo after leaving the page ----------
+
+async function applyRecoveredDecision(record, decision) {
+  const isCurrent = () => record.key === `${state.folder.id}|${state.month}`;
+  if (decision && decision.status === 'finished') {
+    if (record.action === 'run') {
+      state.run = { key: record.key, phase: decision.error ? 'error' : 'done', message: decision.message, runId: record.runId || null };
+      if (decision.error) state.pushResult = null;
+    } else {
+      state.pushResult = { key: record.key, resp: decision.result };
+    }
+    if (isCurrent()) await loadSchedule();
+    else if (state.tab === 'schedule') renderSchedule();
+    updateRunUi();
+    showFinishOverlay(decision.message, decision.error ? 'error' : 'done');
+    toast(decision.message, decision.error ? 'bad' : '');
+    return;
+  }
+  if (isCurrent()) await loadSchedule();
+  else if (state.tab === 'schedule') renderSchedule();
+  showFinishOverlay(decision.message || ACTION_MAYBE_FINISHED_MESSAGE, 'info');
+  toast(decision.message || ACTION_MAYBE_FINISHED_MESSAGE);
+}
+
+async function recoverRunningAction() {
+  if (!state.api || !state.allow || !state.folder) return;
+  if (state.busy || state.recovering) return;
+  const storage = overlayStorage();
+  const record = readRunningAction(storage);
+  if (!record) return;
+  state.recovering = true;
+  let decision = null;
+  try {
+    state.busy = record;
+    if (record.action !== 'run') state.pushKey = record.key;
+    showBusyOverlay(record, { recovering: true });
+    if (state.tab === 'schedule' && state.sched) renderSchedule();
+    while (true) {
+      let row = null;
+      let loaded = true;
+      try {
+        const rows = await state.api.select('schedules', `folder_id=eq.${enc(record.folderId)}&month=eq.${enc(record.month)}&select=*`);
+        row = rows && rows[0] ? rows[0] : null;
+      } catch (err) {
+        loaded = false;
+        console.error('could not check the last action', err);
+      }
+      if (!loaded) {
+        decision = { status: 'unknown', stale: false, message: ACTION_MAYBE_FINISHED_MESSAGE, refresh: true, clear: true };
+        break;
+      }
+      decision = recoveryDecision(record, row, Date.now());
+      if (decision.status === 'finished' || decision.status === 'unknown') break;
+      if (decision.status === 'poll_run' && decision.runId) {
+        showBusyOverlay(record, { recovering: true, message: busyMessage('run', { recover: true }), note: ACTION_STILL_WORKING_NOTE });
+        const resp = await callRunFunction({ action: 'status', runId: decision.runId });
+        const runDecision = recoveredRunView(resp);
+        decision = runDecision;
+        if (runDecision.status === 'finished' || runDecision.status === 'unknown') break;
+      } else {
+        showBusyOverlay(record, { recovering: true, message: decision.message, note: ACTION_STILL_WORKING_NOTE });
+      }
+      await new Promise((r) => setTimeout(r, 2500));
+    }
+  } catch (err) {
+    console.error('last action recovery failed', err);
+    decision = { status: 'unknown', stale: false, message: ACTION_MAYBE_FINISHED_MESSAGE, refresh: true, clear: true };
+  }
+  clearBusy();
+  state.recovering = false;
+  if (state.pushKey === record.key) state.pushKey = '';
+  try {
+    await applyRecoveredDecision(record, decision || { status: 'unknown', message: ACTION_MAYBE_FINISHED_MESSAGE });
+  } catch (err) {
+    console.error('last action result could not be shown', err);
+    try { if (record.key === `${state.folder.id}|${state.month}`) await loadSchedule(); } catch (e) {}
+    showFinishOverlay(ACTION_MAYBE_FINISHED_MESSAGE, 'info');
+    toast(ACTION_MAYBE_FINISHED_MESSAGE);
+  } finally {
     updateRunUi();
   }
 }
@@ -1828,6 +2057,7 @@ async function onClick(e) {
   const el = e.target.closest('[data-action]');
   if (!el) return;
   const action = el.dataset.action;
+  if (state.busy && (action === 'run-schedule' || action === 'push-pco' || action === 'undo-push' || action === 'delete-proposal')) return;
   try {
     // Schedule
     if (action === 'sched-mode') {
@@ -1939,6 +2169,18 @@ async function onClick(e) {
       }
       state.pushKey = key;
       state.pushResult = null;
+      const pushAction = 'push';
+      const checkRecord = createActionRecord({
+        action: pushAction,
+        phase: 'check',
+        folderId: state.folder.id,
+        folderName: state.folder.name,
+        month: state.month,
+        startedAt: Date.now(),
+        people: counts.people,
+        baseline: baselineFromRow(s.row),
+      });
+      putBusy(checkRecord);
       renderSchedule();
       try {
         if (s.dirty) {
@@ -1952,12 +2194,18 @@ async function onClick(e) {
         // 1. Check names in Planning Center before asking to push.
         const check = await callPushFunction({ folderId: state.folder.id, month: state.month, action: 'check' });
         if (!check || !check.ok) {
+          clearBusy();
           state.pushKey = '';
           state.pushResult = { key, resp: check || { ok: false } };
           if (key === `${state.folder.id}|${state.month}`) await loadSchedule();
-          toast(pushStateView(check || { ok: false }).message, 'bad');
+          const checkView = pushStateView(check || { ok: false });
+          showFinishOverlay(checkView.message, 'error');
+          toast(checkView.message, 'bad');
           return;
         }
+        // Names are checked. Hide the mask while the leader picks names or confirms.
+        clearBusy();
+        hideOverlay();
         // 2. If two or more people share a name, let the leader pick one.
         let picks = {};
         const ambiguous = Array.isArray(check.ambiguous) ? check.ambiguous : [];
@@ -1978,17 +2226,33 @@ async function onClick(e) {
           return;
         }
         // 4. Push: add only. The chosen names go with the request.
+        const sendRecord = createActionRecord({
+          action: pushAction,
+          phase: 'sending',
+          folderId: state.folder.id,
+          folderName: state.folder.name,
+          month: state.month,
+          startedAt: Date.now(),
+          people: counts.people,
+          baseline: baselineFromRow(s.row),
+        });
+        putBusy(sendRecord);
+        renderSchedule();
         const resp = await callPushFunction({ folderId: state.folder.id, month: state.month, action: 'push', picks });
+        clearBusy();
         state.pushKey = '';
         state.pushResult = { key, resp };
         if (key === `${state.folder.id}|${state.month}`) await loadSchedule();
         const view = pushStateView(resp);
+        showFinishOverlay(view.message, view.ok ? 'done' : 'error');
         toast(view.message, view.ok ? '' : 'bad');
       } catch (err) {
         console.error('push to Planning Center failed', err);
+        clearBusy();
         state.pushKey = '';
         state.pushResult = { key, resp: { ok: false } };
         if (key === `${state.folder.id}|${state.month}`) renderSchedule();
+        showFinishOverlay('Could not push the proposal to Planning Center. Try again in a minute.', 'error');
         toast('Could not push the proposal to Planning Center. Try again in a minute.', 'bad');
       }
       return;
@@ -2009,21 +2273,36 @@ async function onClick(e) {
         return;
       }
       if (!confirm(undoConfirmText(undoList))) return;
+      const undoRecord = createActionRecord({
+        action: 'undo',
+        phase: 'sending',
+        folderId: state.folder.id,
+        folderName: state.folder.name,
+        month: state.month,
+        startedAt: Date.now(),
+        people: undoList.length,
+        baseline: baselineFromRow(s.row),
+      });
       state.pushKey = key;
       state.pushResult = null;
+      putBusy(undoRecord);
       renderSchedule();
       try {
         const resp = await callPushFunction({ folderId: state.folder.id, month: state.month, action: 'undo' });
+        clearBusy();
         state.pushKey = '';
         state.pushResult = { key, resp };
         if (key === `${state.folder.id}|${state.month}`) await loadSchedule();
         const view = undoStateView(resp);
+        showFinishOverlay(view.message, view.ok ? 'done' : 'error');
         toast(view.message, view.ok ? '' : 'bad');
       } catch (err) {
         console.error('undo push failed', err);
+        clearBusy();
         state.pushKey = '';
         state.pushResult = { key, resp: { ok: false, action: 'undo' } };
         if (key === `${state.folder.id}|${state.month}`) renderSchedule();
+        showFinishOverlay(UNDO_FAILED_MESSAGE, 'error');
         toast(UNDO_FAILED_MESSAGE, 'bad');
       }
       return;
@@ -2230,6 +2509,8 @@ async function onChange(e) {
       if (state.run && state.run.phase === 'building') {
         state.runToken = (state.runToken || 0) + 1;
         state.run = null;
+        clearBusy();
+        hideOverlay();
       }
       renderHeader();
       await loadSchedule();
@@ -2569,10 +2850,22 @@ async function boot() {
     try { parseMonth(state.month); } catch (e) { state.month = defaultScheduleMonth(); }
     // A past month from a link is ignored: the page opens on the next upcoming month.
     if (isPastMonth(state.month)) state.month = defaultScheduleMonth();
+    // If an action was running when the page was left, open on that folder and
+    // month so the result can be shown when it is found.
+    const savedAction = readRunningAction(overlayStorage());
+    if (savedAction) {
+      const savedFolder = allowed.find((f) => f.id === savedAction.folderId);
+      if (savedFolder && /^\d{4}-\d{2}$/.test(savedAction.month) && !isPastMonth(savedAction.month)) {
+        state.folder = savedFolder;
+        state.month = savedAction.month;
+        state.tab = 'schedule';
+      }
+    }
     showApp();
     initShell();
     await showTab();
     queueInitialPlanPrefetch();
+    await recoverRunningAction();
   } catch (err) {
     console.error(err);
     gate(`<h1>Could not open the app</h1><p>Try again in a minute.</p><div class="g-actions"><button class="btn" id="gateRetry" type="button">Try again</button></div>`);

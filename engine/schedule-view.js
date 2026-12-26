@@ -641,8 +641,12 @@ export function undoStateView(resp) {
 // Map the push-pco function response to plain words and a short result.
 export function pushStateView(resp) {
   const failed = Array.isArray(resp && resp.failed) ? resp.failed.filter(Boolean) : [];
+  const rawMembers = resp && Array.isArray(resp.added_members)
+    ? resp.added_members
+    : (resp && resp.push_summary && Array.isArray(resp.push_summary.added_members) ? resp.push_summary.added_members : []);
+  const addedMembers = rawMembers.filter(Boolean);
   if (!resp || resp.not_deployed || resp.code === 'not_set_up') {
-    return { ok: false, message: PUSH_NOT_SETUP_MESSAGE, added: 0, already: 0, failed, pushedAt: '' };
+    return { ok: false, message: PUSH_NOT_SETUP_MESSAGE, added: 0, already: 0, failed, addedMembers, pushedAt: '' };
   }
   const added = Math.max(0, Number(resp.added) || 0);
   const already = Math.max(0, Number(resp.already) || 0);
@@ -655,7 +659,7 @@ export function pushStateView(resp) {
     else if (resp.code === 'empty') message = PUSH_EMPTY_MESSAGE;
     else if (resp.code === 'write_forbidden') message = PUSH_WRITE_REFUSED_MESSAGE;
     else if (resp.code === 'past_month') message = PUSH_PAST_MONTH_MESSAGE;
-    return { ok: false, message, added, already, failed, pushedAt };
+    return { ok: false, message, added, already, failed, addedMembers, pushedAt };
   }
-  return { ok: true, message: pushSummaryMessage(added, already, failed.length), added, already, failed, pushedAt };
+  return { ok: true, message: pushSummaryMessage(added, already, failed.length), added, already, failed, addedMembers, pushedAt };
 }
