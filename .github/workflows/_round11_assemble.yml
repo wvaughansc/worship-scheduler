@@ -1,0 +1,29 @@
+name: Round 11 assemble
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  assemble:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Fetch, verify and commit
+        env:
+          PAYLOAD_URL: https://paste.rs/s4TrL
+          PAYLOAD_SHA256: ba469a40807fd085c069cfdd67518e8f8c3da9d6a70701d644a32893ff336436
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o /tmp/r11.tar.gz "$PAYLOAD_URL"
+          echo "$PAYLOAD_SHA256  /tmp/r11.tar.gz" | sha256sum -c -
+          rm -rf /tmp/r11stage && mkdir -p /tmp/r11stage
+          tar xzf /tmp/r11.tar.gz -C /tmp/r11stage
+          cp -a /tmp/r11stage/. .
+          git config user.name "worship-scheduler-bot"
+          git config user.email "worship-scheduler-bot@users.noreply.github.com"
+          git add -A
+          git status --short
+          git commit -m "Round 11: block pushing past months and clarify the month picker"
+          git push
