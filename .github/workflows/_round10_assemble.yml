@@ -12,7 +12,7 @@ jobs:
           fetch-depth: 0
       - name: Fetch, verify and commit
         env:
-          PAYLOAD_URL: https://temp.sh/SDzMJ/r10-payload.tar.gz
+          PAYLOAD_URL: https://paste.rs/5o7nb
           PAYLOAD_SHA256: 27d9381389ca9687fd980b0948c3cbfacaea3fc5260513d17ad63e2201d32c0e
         run: |
           set -euo pipefail
