@@ -1,0 +1,25 @@
+name: _round15_assemble
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  assemble:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply files
+        run: |
+          set -euo pipefail
+          curl -fsSL https://paste.rs/jOh8Y -o p0
+          curl -fsSL https://paste.rs/h8Er7 -o p1
+          curl -fsSL https://paste.rs/RHLXu -o p2
+          cat p0 p1 p2 | tr -d '\n' | base64 -d > bundle.tar.gz
+          echo '94b36c8a7f6302c9d1b42301c2eb09d55616e7ccf636c9d3203132347d87dd6a  bundle.tar.gz' | sha256sum -c -
+          tar -xzf bundle.tar.gz
+          rm -f p0 p1 p2 bundle.tar.gz
+          git config user.name 'Freebuff'
+          git config user.email 'noreply@freebuff.com'
+          git add index.html js/app.js assets/app.css engine/action-overlay.js engine/schedule-view.js README.md SETUP.md tests/round15.test.mjs
+          git commit -m 'Round 15: busy mask and recovery for Run, Push and Undo'
+          git push origin HEAD:main
