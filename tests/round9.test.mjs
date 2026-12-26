@@ -226,16 +226,16 @@ test('month-plans returns rate_limited with no save when 429 keeps failing, and 
 
 test('AV matching treats Slides and projected media as AV, and shadow positions are never proposed', () => {
   assert.ok(AV_KEYWORDS.includes('Slide'));
-  for (const name of ['Slides', 'Slide', 'Slides (Shadow)', 'Slides Team', 'Projection', 'Projection Operator', 'Lyrics Operator']) {
+  for (const name of ['Slides', 'Slide', 'Slides (Shadow)', 'Slides Team', 'Projection', 'Projection Operator', 'Lyrics Operator', 'Director', 'Resource Download']) {
     assert.equal(isAvPosition(name), true, `${name} is AV`);
   }
-  for (const name of ['Worship Leader', 'Vocals', 'Keys', 'Drums', 'Host', 'Director', 'Resource Download']) {
+  for (const name of ['Worship Leader', 'Vocals', 'Keys', 'Drums', 'Host']) {
     assert.equal(isAvPosition(name), false, `${name} is not AV`);
   }
 
   const rules = {
     schemaVersion: 2,
-    positions: ['Worship Leader', 'Vocals', 'Audio', 'Audio (Shadow)', 'Lights', 'Slides', 'Slides (Shadow)', 'Resource Download'],
+    positions: ['Worship Leader', 'Vocals', 'Audio', 'Audio (Shadow)', 'Lights', 'Slides', 'Slides (Shadow)', 'Director', 'Resource Download'],
     requiredPositions: ['Worship Leader', 'Vocals', 'Audio', 'Slides'],
     slotsPerPosition: { Vocals: 2 },
     defaults: { frequency: 'once_a_month', noBackToBack: true },
@@ -274,11 +274,11 @@ test('AV matching treats Slides and projected media as AV, and shadow positions 
   });
 
   const on = buildContext(input(true));
-  assert.deepEqual(on.positions, ['Worship Leader', 'Vocals', 'Resource Download'], 'AV and shadow rows are left out when AV is ignored');
+  assert.deepEqual(on.positions, ['Worship Leader', 'Vocals'], 'AV and shadow rows are left out when AV is ignored');
   assert.deepEqual(on.requiredPositions, ['Worship Leader', 'Vocals'], 'required AV positions are left out too');
   const proposalOn = buildProposal(input(true));
   for (const slots of Object.values(proposalOn.schedule)) {
-    for (const av of ['Audio', 'Lights', 'Slides', 'Audio (Shadow)', 'Slides (Shadow)']) {
+    for (const av of ['Audio', 'Lights', 'Slides', 'Audio (Shadow)', 'Slides (Shadow)', 'Director', 'Resource Download']) {
       assert.ok(!(av in slots), `${av} row is not in the proposal when AV is ignored`);
     }
   }
@@ -288,6 +288,8 @@ test('AV matching treats Slides and projected media as AV, and shadow positions 
   assert.ok(off.positions.includes('Audio'));
   assert.ok(off.positions.includes('Lights'));
   assert.ok(off.positions.includes('Slides'));
+  assert.ok(off.positions.includes('Director'), 'other folders can still include Director');
+  assert.ok(off.positions.includes('Resource Download'), 'other folders can still include Resource Download');
   assert.ok(!off.positions.includes('Slides (Shadow)'), 'shadow positions are always left out');
   assert.ok(!off.positions.includes('Audio (Shadow)'));
   assert.ok(!(off.existing.p1 || []).some((m) => /shadow/i.test(m.position)));

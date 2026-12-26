@@ -22,6 +22,8 @@ export const AV_KEYWORDS = [
   'Lyrics',
   'Slide',
   'Projection',
+  'Director',
+  'Resource Download',
 ];
 
 // The only folder seeded ON for AV ignore.
