@@ -290,7 +290,7 @@ async function main() {
     };
 
     const planRecords = [];
-    const positionsFromPlans = new Map(); // personId -> [positions]
+    const positionsByPersonHistory = new Map(); // personId -> [positions]
     for (const plan of plans) {
       const times = await getPlanTimes(serviceTypeId, plan.id);
       let rows = [];
@@ -309,8 +309,8 @@ async function main() {
         personNameById,
       });
       for (const [personId, positions] of built.positionsByPerson) {
-        if (!positionsFromPlans.has(personId)) positionsFromPlans.set(personId, []);
-        for (const pos of positions) positionsFromPlans.get(personId).push(pos);
+        if (!positionsByPersonHistory.has(personId)) positionsByPersonHistory.set(personId, []);
+        for (const pos of positions) positionsByPersonHistory.get(personId).push(pos);
       }
       planRecords.push(built.record);
     }
@@ -331,7 +331,7 @@ async function main() {
     }
     // Plan history adds positions for team members when the token cannot read
     // position assignments. It never adds people who are not on the team.
-    for (const [personId, positions] of positionsFromPlans) {
+    for (const [personId, positions] of positionsByPersonHistory) {
       const rec = rosterByPerson.get(personId);
       if (!rec) continue;
       for (const pos of positions) {

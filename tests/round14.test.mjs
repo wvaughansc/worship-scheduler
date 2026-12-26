@@ -644,6 +644,7 @@ test('sync stores Planning Center teams and position categories, preserves saved
   assert.match(pco, /relationships[\s\S]*team/);
   const sync = read('scripts/sync.mjs');
   assert.match(sync, /import \{\s*effectivePositionCategories,\s*normalizeCategoryMap,\s*positionsFromPlans,\s*\} from '\.\.\/engine\/categories\.js';/);
+  assert.ok(!/const positionsFromPlans = new Map/.test(sync), 'sync does not shadow the imported positionsFromPlans helper');
   assert.match(sync, /await pco\.positionTeams\(serviceTypeId\)/);
   assert.match(sync, /position_teams: positionTeams/);
   assert.match(sync, /'position_categories'/);
