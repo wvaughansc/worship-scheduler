@@ -22,6 +22,8 @@ const NO_PROPOSAL = 'There is no saved proposal for this month.';
 const EMPTY = 'This proposal has no people to push.';
 const WRITE_REFUSED = 'Planning Center did not allow the change. Ask your admin to check the Planning Center connection.';
 const PAST_MONTH = "You can't push a past month. Check the year.";
+const NOTHING_TO_UNDO = 'There is nothing to undo for this proposal.';
+const UNDO_FAILED = 'Could not undo the push. Try again in a minute.';
 
 const PCO_ATTEMPTS = 3;
 const PCO_RETRY_BASE_MS = 250;
@@ -270,7 +272,30 @@ function makePco({ env, fetchImpl, retryBaseMs }) {
     throw pcoError(429, '');
   }
 
-  return { getAll, addTeamMember };
+  // Undo only: remove one plan team member that this app added. A 404 means
+  // the person is already gone from the plan, which is not an error.
+  async function deleteTeamMember(serviceTypeId, planId, teamMemberId) {
+    const path = `/service_types/${encodeURIComponent(serviceTypeId)}/plans/${encodeURIComponent(planId)}/team_members/${encodeURIComponent(teamMemberId)}`;
+    const headers = { Authorization: authHeader, Accept: 'application/json', 'User-Agent': 'worship-scheduler' };
+    for (let attempt = 0; attempt < PCO_ATTEMPTS; attempt++) {
+      let res;
+      try {
+        res = await fetchImpl(pcoBase(env) + path, { method: 'DELETE', headers });
+      } catch (e) {
+        throw pcoError(0, '', 'Planning Center did not answer.');
+      }
+      if (res.status === 404) return { gone: true };
+      if (res.ok) return { gone: false };
+      if (res.status === 429 && attempt < PCO_ATTEMPTS - 1) {
+        await wait(retryBaseMs * (attempt + 1));
+        continue;
+      }
+      throw pcoError(res.status, await readDetail(res));
+    }
+    throw pcoError(429, '');
+  }
+
+  return { get, getAll, addTeamMember, deleteTeamMember };
 }
 
 function personNameOf(row) {
@@ -336,6 +361,9 @@ export async function handlePushPco(req, deps = {}) {
   const folderId = String(body.folderId || '').trim();
   const month = String(body.month || '').trim();
   if (!folderId || !/^\d{4}-\d{2}$/.test(month)) return fail('failed', FAILED);
+  const requestedAction = String(body.action || 'push').toLowerCase();
+  const action = requestedAction === 'undo' ? 'undo' : (requestedAction === 'check' ? 'check' : 'push');
+  const picksIn = body.picks && typeof body.picks === 'object' && !Array.isArray(body.picks) ? body.picks : {};
 
   // 3. Folder list, editor check and the home campus guard.
   let folders = [];
@@ -363,7 +391,8 @@ export async function handlePushPco(req, deps = {}) {
     return fail(guard.code, guard.message, guard.code === 'forbidden' ? 403 : 200);
   }
   // Refuse past months before any proposal read or Planning Center call.
-  if (isPastMonth(month, now())) {
+  // Undo stays open so a mistaken past push can still be reversed.
+  if (action !== 'undo' && isPastMonth(month, now())) {
     return fail('past_month', PAST_MONTH);
   }
   const folder = folders.find((f) => f && String(f.id) === folderId) || {};
@@ -391,31 +420,115 @@ export async function handlePushPco(req, deps = {}) {
     return fail('not_set_up', NOT_SETUP);
   }
 
+  // Undo removes only the plan team members recorded by the last push. It
+  // never touches anyone else on the plans, and it never adds anyone.
+  if (action === 'undo') {
+    if (!schedRow) return fail('no_proposal', NO_PROPOSAL);
+    const summary = schedRow.push_summary && typeof schedRow.push_summary === 'object' ? schedRow.push_summary : {};
+    const members = Array.isArray(summary.added_members) ? summary.added_members.filter(Boolean) : [];
+    if (!members.length) return fail('nothing_to_undo', NOTHING_TO_UNDO);
+    try {
+      const pco = makePco({ env, fetchImpl, retryBaseMs });
+      const removed = [];
+      const alreadyGone = [];
+      const failed = [];
+      const remaining = [];
+      let writeRefused = false;
+      for (let i = 0; i < members.length; i++) {
+        const m = members[i];
+        const planId = String(m.planId || '');
+        const memberId = String(m.teamMemberId || '');
+        if (!planId || !memberId) continue;
+        try {
+          const r = await pco.deleteTeamMember(folderId, planId, memberId);
+          const item = { name: collapse(m.name), date: collapse(m.date), position: collapse(m.position) };
+          if (r.gone) alreadyGone.push(item);
+          else removed.push(item);
+        } catch (e) {
+          const status = Number(e && e.status) || 0;
+          if (status === 401 || status === 403) {
+            writeRefused = true;
+            console.error('push-pco: Planning Center refused the undo', status);
+            for (let j = i; j < members.length; j++) remaining.push(members[j]);
+            break;
+          }
+          console.error('push-pco: undo failed', planId, status || 'error');
+          failed.push({
+            name: collapse(m.name),
+            date: collapse(m.date),
+            position: collapse(m.position),
+            reason: (e && e.detail) ? e.detail : 'Planning Center did not answer.',
+          });
+          remaining.push(m);
+        }
+      }
+      const cleared = remaining.length === 0;
+      let updated = false;
+      try {
+        let patchBody = null;
+        if (cleared) patchBody = { pushed_at: null, push_summary: null };
+        else if (remaining.length < members.length) patchBody = { push_summary: { ...summary, added_members: remaining } };
+        if (patchBody) {
+          const upRes = await fetchImpl(
+            `${supabaseUrl}/rest/v1/schedules?folder_id=eq.${encodeURIComponent(folderId)}&month=eq.${encodeURIComponent(month)}`,
+            {
+              method: 'PATCH',
+              headers: { ...adminHeaders, Prefer: 'return=minimal' },
+              body: JSON.stringify(patchBody),
+            }
+          );
+          updated = upRes.ok;
+          if (!upRes.ok) console.error('push-pco: undo marker update failed', upRes.status);
+        }
+      } catch (_e) {
+        updated = false;
+        console.error('push-pco: undo marker update failed', 'error');
+      }
+      console.log('push-pco: undo done', folderId, month, removed.length, alreadyGone.length, failed.length, writeRefused ? 'write_refused' : 'ok');
+      if (writeRefused) {
+        return json({
+          ok: false,
+          code: 'write_forbidden',
+          message: WRITE_REFUSED,
+          action: 'undo',
+          removed: removed.length,
+          already_gone: alreadyGone.length,
+          failed,
+          cleared,
+          updated,
+        });
+      }
+      return json({
+        ok: true,
+        action: 'undo',
+        removed: removed.length,
+        already_gone: alreadyGone.length,
+        failed,
+        cleared,
+        updated,
+      });
+    } catch (e) {
+      const status = Number(e && e.status) || 0;
+      console.error('push-pco: undo failed', status || 'error', e && e.message);
+      if (status === 401 || status === 403) return fail('write_forbidden', WRITE_REFUSED, 200, `pco_${status}`);
+      return fail('failed', UNDO_FAILED, 200, status ? `pco_${status}` : 'pco_failed');
+    }
+  }
+
   try {
     const pco = makePco({ env, fetchImpl, retryBaseMs });
     const roster = Array.isArray(folder.roster) ? folder.roster : [];
 
-    // 5. Read the folder's team positions and all people once. Reads only.
-    const [teamPositionRows, peopleRows] = await Promise.all([
-      pco.getAll(`/service_types/${encodeURIComponent(folderId)}/team_positions`),
-      pco.getAll('/people'),
-    ]);
-
-    const teamsByPosition = new Map();
-    for (const tp of teamPositionRows) {
-      const pos = collapse(tp && tp.attributes && tp.attributes.name).toLowerCase();
-      const rel = tp && tp.relationships && tp.relationships.team && tp.relationships.team.data;
-      const teamId = rel ? String(rel.id) : '';
-      if (!pos || !teamId) continue;
-      if (!teamsByPosition.has(pos)) teamsByPosition.set(pos, new Set());
-      teamsByPosition.get(pos).add(teamId);
-    }
-
+    // 5. Read all people once. Reads only. Used for the name check and the push.
+    const peopleRows = await pco.getAll('/people');
     const pcoPeopleByName = new Map();
+    const pcoPeopleById = new Map();
     for (const p of peopleRows) {
       const name = personNameOf(p).toLowerCase();
       const id = String((p && p.id) || '');
-      if (!name || !id) continue;
+      if (!id) continue;
+      pcoPeopleById.set(id, personNameOf(p));
+      if (!name) continue;
       if (!pcoPeopleByName.has(name)) pcoPeopleByName.set(name, new Set());
       pcoPeopleByName.get(name).add(id);
     }
@@ -426,9 +539,65 @@ export async function handlePushPco(req, deps = {}) {
         if (r && r.personId && collapse(r.name).toLowerCase() === key) ids.add(String(r.personId));
       }
       if (!ids.size) for (const id of pcoPeopleByName.get(key) || []) ids.add(id);
-      if (!ids.size) return { error: 'Not found in Planning Center.' };
-      if (ids.size > 1) return { error: 'More than one person in Planning Center has this name.' };
-      return { id: [...ids][0] };
+      const list = [...ids];
+      if (!list.length) return { ids: [], error: 'Not found in Planning Center.' };
+      if (list.length > 1) return { ids: list, error: 'More than one person in Planning Center has this name.' };
+      return { ids: list, id: list[0] };
+    }
+
+    // Check step: no writes. Return each name that matches more than one person
+    // in Planning Center, with short details so the leader can pick the right one.
+    if (action === 'check') {
+      const checkPlanIds = [...new Set(assignments.map((a) => a.planId))];
+      const names = [];
+      const seenNames = new Set();
+      for (const a of assignments) {
+        const key = collapse(a.name).toLowerCase();
+        if (seenNames.has(key)) continue;
+        seenNames.add(key);
+        names.push(collapse(a.name));
+      }
+      const ambiguous = [];
+      for (const name of names) {
+        const person = resolvePerson(name);
+        if (!person.ids || person.ids.length < 2) continue;
+        const candidates = [];
+        for (const id of person.ids) {
+          let detail = '';
+          try {
+            const pRes = await pco.get(`/people/${encodeURIComponent(id)}`);
+            const attrs = (pRes && pRes.data && pRes.data.attributes) || {};
+            const bits = [];
+            if (attrs.grade != null && collapse(attrs.grade)) bits.push(`Grade ${collapse(attrs.grade)}`);
+            if (attrs.status && /inactive/i.test(String(attrs.status))) bits.push('Inactive');
+            try {
+              const eRes = await pco.get(`/people/${encodeURIComponent(id)}/emails?per_page=1`);
+              const addr = eRes && Array.isArray(eRes.data) && eRes.data[0] && eRes.data[0].attributes && eRes.data[0].attributes.address;
+              if (addr) bits.push(collapse(addr));
+            } catch (_e) {
+              // No email detail; the name and id still tell the choices apart.
+            }
+            detail = bits.join(' · ');
+          } catch (_e) {
+            detail = '';
+          }
+          candidates.push({ id, name: pcoPeopleById.get(id) || name, detail });
+        }
+        ambiguous.push({ name, candidates });
+      }
+      return json({ ok: true, action: 'check', total: assignments.length, plans: checkPlanIds.length, ambiguous });
+    }
+
+    // 5b. Read the folder's team positions once for the push. Reads only.
+    const teamPositionRows = await pco.getAll(`/service_types/${encodeURIComponent(folderId)}/team_positions`);
+    const teamsByPosition = new Map();
+    for (const tp of teamPositionRows) {
+      const pos = collapse(tp && tp.attributes && tp.attributes.name).toLowerCase();
+      const rel = tp && tp.relationships && tp.relationships.team && tp.relationships.team.data;
+      const teamId = rel ? String(rel.id) : '';
+      if (!pos || !teamId) continue;
+      if (!teamsByPosition.has(pos)) teamsByPosition.set(pos, new Set());
+      teamsByPosition.get(pos).add(teamId);
     }
 
     // 6. What each target plan already has. Also note which team each existing
@@ -485,6 +654,14 @@ export async function handlePushPco(req, deps = {}) {
     let already = 0;
     const failed = [];
     const seen = new Set();
+    const addedMembers = [];
+    const usedPicks = {};
+    const picksByKey = new Map();
+    for (const [k, v] of Object.entries(picksIn)) {
+      const kk = collapse(k).toLowerCase();
+      const vv = String(v == null ? '' : v).trim();
+      if (kk && vv) picksByKey.set(kk, vv);
+    }
     let writeRefused = false;
 
     for (const a of assignments) {
@@ -494,11 +671,20 @@ export async function handlePushPco(req, deps = {}) {
         continue;
       }
       const person = resolvePerson(a.name);
-      if (!person.id) {
+      let personId = person.id || '';
+      if (!personId && person.ids && person.ids.length > 1) {
+        const nameKey = collapse(a.name).toLowerCase();
+        const picked = picksByKey.get(nameKey);
+        if (picked && person.ids.includes(picked)) {
+          personId = picked;
+          usedPicks[collapse(a.name)] = picked;
+        }
+      }
+      if (!personId) {
         failed.push({ name: a.name, date: a.date, position: a.position, reason: person.error });
         continue;
       }
-      const key = `${a.planId}|${person.id}|${posLower}`;
+      const key = `${a.planId}|${personId}|${posLower}`;
       if (seen.has(key)) continue;
       seen.add(key);
       if (existing.has(key)) {
@@ -511,12 +697,14 @@ export async function handlePushPco(req, deps = {}) {
         continue;
       }
       try {
-        await pco.addTeamMember(folderId, a.planId, {
-          person_id: person.id,
+        const created = await pco.addTeamMember(folderId, a.planId, {
+          person_id: personId,
           team_id: team.id,
           team_position_name: a.position,
           prepare_notification: true,
         });
+        const memberId = String((created && created.data && created.data.id) || '');
+        addedMembers.push({ planId: a.planId, teamMemberId: memberId, personId, name: a.name, date: a.date, position: a.position });
         added += 1;
         existing.add(key);
       } catch (e) {
@@ -550,6 +738,8 @@ export async function handlePushPco(req, deps = {}) {
         total: assignments.length,
         plans: planIds.length,
         by: email,
+        picks: usedPicks,
+        added_members: addedMembers,
       };
       try {
         const upRes = await fetchImpl(

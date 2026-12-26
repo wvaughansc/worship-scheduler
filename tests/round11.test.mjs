@@ -196,7 +196,7 @@ test('page: month picker shows the month in words, warns for past months, and Pu
   assert.match(app, /state\.month = defaultScheduleMonth\(\);/);
   assert.ok(!/state\.month = currentMonth\(\)/.test(app), 'the page no longer opens on the current month');
   // Month picker stays a native month input, with the plain month and year next to it.
-  assert.match(app, /<input type="month" id="monthInput" value="\$\{esc\(state\.month\)\}" data-change="schedule-month" aria-label="Month">/);
+  assert.match(app, /<input type="month" id="monthInput" value="\$\{esc\(state\.month\)\}" min="\$\{esc\(minMonth\)\}" data-change="schedule-month" aria-label="Month">/);
   assert.match(app, /id="monthChosen" aria-live="polite">\$\{esc\(chosen\)\}<\/strong>/);
   assert.match(app, /const chosen = monthLabel\(state\.month\);/);
   assert.match(app, /const pastWarning = monthPastWarning\(state\.month\);/);

@@ -9,7 +9,7 @@ import {
   checkSchedule,
   scheduleToText,
 } from '../engine/engine.js';
-import { localTime, monthLabel, parseMonth, defaultScheduleMonth } from '../engine/dates.js';
+import { localTime, monthLabel, parseMonth, defaultScheduleMonth, currentMonth, isPastMonth } from '../engine/dates.js';
 import {
   FREQUENCIES,
   PAIR_RULES,
@@ -46,9 +46,16 @@ import {
   PLANS_BUSY_MESSAGE,
   PUSH_EMPTY_MESSAGE,
   PUSH_PAST_MONTH_MESSAGE,
+  PAST_MONTH_PICK_MESSAGE,
+  UNDO_NOTHING_MESSAGE,
+  UNDO_FAILED_MESSAGE,
   pushGuard,
   pushMonthGuard,
   monthPastWarning,
+  pushConfirmGroups,
+  pushConfirmText,
+  undoConfirmText,
+  undoStateView,
   pushConfirmMessage,
   pushCounts,
   pushStateView,
@@ -643,10 +650,11 @@ function scheduleControlsHtml() {
   const busy = !!(state.run && state.run.phase === 'building' && state.run.key === `${state.folder.id}|${state.month}`);
   const chosen = monthLabel(state.month);
   const pastWarning = monthPastWarning(state.month);
+  const minMonth = currentMonth();
   return `<section class="card">
       <h2>${esc(state.folder.name)} — ${esc(chosen)}</h2>
       <div class="toolbar sched-controls">
-        <label class="picker"><span>Month</span><input type="month" id="monthInput" value="${esc(state.month)}" data-change="schedule-month" aria-label="Month"></label>
+        <label class="picker"><span>Month</span><input type="month" id="monthInput" value="${esc(state.month)}" min="${esc(minMonth)}" data-change="schedule-month" aria-label="Month"></label>
         <strong class="month-chosen" id="monthChosen" aria-live="polite">${esc(chosen)}</strong>
         ${editable ? `<button class="btn" type="button" id="runBtn" data-action="run-schedule" ${busy ? 'disabled' : ''}>${busy ? 'Building…' : 'Run'}</button>` : ''}
         <span class="run-status" id="runStatus" role="status"></span>
@@ -697,10 +705,12 @@ function scheduleTableViewHtml(s, view) {
   const key = `${state.folder.id}|${state.month}`;
   const pushing = state.pushKey === key;
   const guard = s.row ? pushGuard(state.allow, state.folder.id, (state.allFolders && state.allFolders.length) ? state.allFolders : allowedFolders()) : null;
+  const undoList = (s.row && s.row.push_summary && Array.isArray(s.row.push_summary.added_members)) ? s.row.push_summary.added_members : [];
   html += `<p class="hint">Each column is one plan in Planning Center, in date order. Dropdown changes re-check the rules and workload live. Blank = unfilled. Changes are saved only when you press Save changes.</p>
       <div class="toolbar">
         ${editable ? '<button class="btn" type="button" data-action="save-schedule">Save changes</button>' : ''}
         ${editable && s.row && guard && guard.allowed ? `<button class="btn" type="button" data-action="push-pco" ${pushing ? 'disabled' : ''}>${pushing ? 'Pushing…' : 'Push to PCO'}</button>` : ''}
+        ${editable && s.row && guard && guard.allowed && undoList.length ? `<button class="btn secondary" type="button" data-action="undo-push" ${pushing ? 'disabled' : ''}>Undo push</button>` : ''}
         <button class="btn secondary" type="button" data-action="copy-table">Copy table</button>
         ${editable && s.row && s.row.manual_edits ? '<button class="btn secondary" type="button" data-action="reset-schedule">Reset to proposal</button>' : ''}
         ${editable && s.row ? `<button class="btn small danger" type="button" data-action="delete-proposal" ${pushing ? 'disabled' : ''}>Delete proposal</button>` : ''}
@@ -747,6 +757,75 @@ function pushResultHtml(resp) {
   return html;
 }
 
+function undoResultHtml(resp) {
+  const v = undoStateView(resp);
+  const cls = v.ok ? 'banner ok' : 'banner bad';
+  let html = `<div class="${cls}" role="status"><strong>${esc(v.message)}</strong>`;
+  if (!v.ok && (v.removed || v.alreadyGone)) {
+    html += `<div class="small" style="margin-top:4px">Before it stopped: removed ${v.removed}, already removed there ${v.alreadyGone}.</div>`;
+  }
+  if (v.failed.length) {
+    html += '<ul class="viol" style="margin-top:6px">';
+    for (const f of v.failed) {
+      const where = [f.name, f.position, f.date].filter(Boolean).join(' · ');
+      html += `<li>${esc(where)}: ${esc(f.reason || 'Could not be removed.')}</li>`;
+    }
+    html += '</ul>';
+  }
+  html += '</div>';
+  return html;
+}
+
+// Popup for names that match more than one Planning Center person. Resolves to
+// { name: personId } for the picked names, or null when cancelled.
+function askAmbiguousPicks(ambiguous) {
+  return new Promise((resolve) => {
+    const wrap = document.createElement('div');
+    wrap.className = 'pick-modal';
+    wrap.setAttribute('role', 'dialog');
+    wrap.setAttribute('aria-modal', 'true');
+    wrap.innerHTML = `<div class="pick-card">
+        <h3>More than one person has this name</h3>
+        <p class="hint">Pick the right person for each name. If you leave one as "Skip this person", it is left out of this push and listed as skipped.</p>
+        <div id="pickList"></div>
+        <div class="toolbar" style="justify-content:flex-end;margin:12px 0 0">
+          <button class="btn secondary" type="button" id="pickCancel">Cancel</button>
+          <button class="btn" type="button" id="pickContinue">Continue</button>
+        </div>
+      </div>`;
+    const list = wrap.querySelector('#pickList');
+    for (const item of ambiguous) {
+      const row = document.createElement('label');
+      row.className = 'pick-row';
+      const name = document.createElement('span');
+      name.className = 'pick-name';
+      name.textContent = item.name;
+      const sel = document.createElement('select');
+      sel.dataset.name = item.name;
+      sel.innerHTML = '<option value="">Skip this person</option>' + (item.candidates || []).map((c) => {
+        const detail = c.detail ? ` — ${c.detail}` : '';
+        return `<option value="${esc(c.id)}">${esc(c.name)}${esc(detail)} (ID ${esc(c.id)})</option>`;
+      }).join('');
+      row.appendChild(name);
+      row.appendChild(sel);
+      list.appendChild(row);
+    }
+    const close = (value) => {
+      wrap.remove();
+      resolve(value);
+    };
+    wrap.querySelector('#pickCancel').addEventListener('click', () => close(null));
+    wrap.querySelector('#pickContinue').addEventListener('click', () => {
+      const picks = {};
+      for (const sel of wrap.querySelectorAll('#pickList select')) {
+        if (sel.value) picks[sel.dataset.name] = sel.value;
+      }
+      close(picks);
+    });
+    document.body.appendChild(wrap);
+  });
+}
+
 function scheduleCardHtml(s) {
   const view = scheduleBoxView(s);
   const { box, hasProposal } = view;
@@ -776,7 +855,10 @@ function scheduleCardHtml(s) {
   }
   html += scheduleTableViewHtml(s, view);
   if (hasProposal && state.pushResult && state.pushResult.key === planKey) {
-    html += `<div id="pushResultBox" class="push-result">${pushResultHtml(state.pushResult.resp)}</div>`;
+    const resultHtml = state.pushResult.resp && state.pushResult.resp.action === 'undo'
+      ? undoResultHtml(state.pushResult.resp)
+      : pushResultHtml(state.pushResult.resp);
+    html += `<div id="pushResultBox" class="push-result">${resultHtml}</div>`;
   }
   if (!hasProposal) {
     html += '<div class="toolbar"><button class="btn secondary" type="button" data-action="go-rules">Open rules for this folder</button></div>';
@@ -1719,7 +1801,6 @@ async function onClick(e) {
         toast(PUSH_EMPTY_MESSAGE, 'bad');
         return;
       }
-      if (!confirm(pushConfirmMessage({ people: counts.people, plans: counts.plans, campus: guard.campus }))) return;
       state.pushKey = key;
       state.pushResult = null;
       renderSchedule();
@@ -1732,7 +1813,36 @@ async function onClick(e) {
           s.row.manual_edits = clone(s.schedule);
           s.dirty = false;
         }
-        const resp = await callPushFunction({ folderId: state.folder.id, month: state.month });
+        // 1. Check names in Planning Center before asking to push.
+        const check = await callPushFunction({ folderId: state.folder.id, month: state.month, action: 'check' });
+        if (!check || !check.ok) {
+          state.pushKey = '';
+          state.pushResult = { key, resp: check || { ok: false } };
+          if (key === `${state.folder.id}|${state.month}`) await loadSchedule();
+          toast(pushStateView(check || { ok: false }).message, 'bad');
+          return;
+        }
+        // 2. If two or more people share a name, let the leader pick one.
+        let picks = {};
+        const ambiguous = Array.isArray(check.ambiguous) ? check.ambiguous : [];
+        if (ambiguous.length) {
+          const chosen = await askAmbiguousPicks(ambiguous);
+          if (!chosen) {
+            state.pushKey = '';
+            if (key === `${state.folder.id}|${state.month}`) renderSchedule();
+            return;
+          }
+          picks = chosen;
+        }
+        // 3. Confirm with every person and their plan date.
+        const groups = pushConfirmGroups(s.data, s.schedule);
+        if (!confirm(pushConfirmText({ people: counts.people, plans: counts.plans, campus: guard.campus, groups }))) {
+          state.pushKey = '';
+          if (key === `${state.folder.id}|${state.month}`) renderSchedule();
+          return;
+        }
+        // 4. Push: add only. The chosen names go with the request.
+        const resp = await callPushFunction({ folderId: state.folder.id, month: state.month, action: 'push', picks });
         state.pushKey = '';
         state.pushResult = { key, resp };
         if (key === `${state.folder.id}|${state.month}`) await loadSchedule();
@@ -1744,6 +1854,41 @@ async function onClick(e) {
         state.pushResult = { key, resp: { ok: false } };
         if (key === `${state.folder.id}|${state.month}`) renderSchedule();
         toast('Could not push the proposal to Planning Center. Try again in a minute.', 'bad');
+      }
+      return;
+    }
+    if (action === 'undo-push') {
+      const s = state.sched;
+      if (!canEdit() || !s || !s.row) return;
+      const key = `${state.folder.id}|${state.month}`;
+      if (state.pushKey === key) return;
+      const guard = pushGuard(state.allow, state.folder.id, (state.allFolders && state.allFolders.length) ? state.allFolders : allowedFolders());
+      if (!guard.allowed) {
+        toast(guard.message || 'Only your home campus can be pushed to Planning Center.', 'bad');
+        return;
+      }
+      const undoList = (s.row.push_summary && Array.isArray(s.row.push_summary.added_members)) ? s.row.push_summary.added_members : [];
+      if (!undoList.length) {
+        toast(UNDO_NOTHING_MESSAGE, 'bad');
+        return;
+      }
+      if (!confirm(undoConfirmText(undoList))) return;
+      state.pushKey = key;
+      state.pushResult = null;
+      renderSchedule();
+      try {
+        const resp = await callPushFunction({ folderId: state.folder.id, month: state.month, action: 'undo' });
+        state.pushKey = '';
+        state.pushResult = { key, resp };
+        if (key === `${state.folder.id}|${state.month}`) await loadSchedule();
+        const view = undoStateView(resp);
+        toast(view.message, view.ok ? '' : 'bad');
+      } catch (err) {
+        console.error('undo push failed', err);
+        state.pushKey = '';
+        state.pushResult = { key, resp: { ok: false, action: 'undo' } };
+        if (key === `${state.folder.id}|${state.month}`) renderSchedule();
+        toast(UNDO_FAILED_MESSAGE, 'bad');
       }
       return;
     }
@@ -1935,6 +2080,11 @@ async function onChange(e) {
     if (change === 'schedule-month') {
       const v = el.value;
       if (!/^\d{4}-\d{2}$/.test(v)) return;
+      if (isPastMonth(v)) {
+        el.value = state.month;
+        toast(PAST_MONTH_PICK_MESSAGE, 'bad');
+        return;
+      }
       state.month = v;
       if (state.run && state.run.phase === 'building') {
         state.runToken = (state.runToken || 0) + 1;
@@ -2268,6 +2418,8 @@ async function boot() {
       state.folder = allowed.find((f) => f.id === params.get('folder'));
     }
     try { parseMonth(state.month); } catch (e) { state.month = defaultScheduleMonth(); }
+    // A past month from a link is ignored: the page opens on the next upcoming month.
+    if (isPastMonth(state.month)) state.month = defaultScheduleMonth();
     showApp();
     initShell();
     await showTab();

@@ -501,12 +501,13 @@ test('page: Push to PCO button, confirm, save-then-push, function call, result s
   assert.match(handler, /const guard = pushGuard\(state\.allow, state\.folder\.id, /);
   assert.match(handler, /if \(!guard\.allowed\) \{/);
   assert.match(handler, /const counts = pushCounts\(s\.data, s\.schedule\);/);
-  assert.match(handler, /if \(!confirm\(pushConfirmMessage\(\{ people: counts\.people, plans: counts\.plans, campus: guard\.campus \}\)\)\) return;/);
+  assert.match(handler, /const groups = pushConfirmGroups\(s\.data, s\.schedule\);/);
+  assert.match(handler, /if \(!confirm\(pushConfirmText\(\{ people: counts\.people, plans: counts\.plans, campus: guard\.campus, groups \}\)\)\) \{/);
   assert.ok(handler.indexOf('if (s.dirty)') > 0, 'unsaved edits are saved before the push');
   const dirtySave = handler.slice(handler.indexOf('if (s.dirty)'), handler.indexOf('const resp = await callPushFunction'));
   assert.match(dirtySave, /manual_edits: clone\(s\.schedule\)/);
   assert.ok(handler.indexOf('if (s.dirty)') < handler.indexOf('callPushFunction('), 'save happens before the function call');
-  assert.match(handler, /const resp = await callPushFunction\(\{ folderId: state\.folder\.id, month: state\.month \}\);/);
+  assert.match(handler, /const resp = await callPushFunction\(\{ folderId: state\.folder\.id, month: state\.month, action: 'push', picks \}\);/);
   assert.match(handler, /state\.pushResult = \{ key, resp \};/);
   assert.match(handler, /await loadSchedule\(\);/);
   assert.match(handler, /const view = pushStateView\(resp\);/);
@@ -545,10 +546,16 @@ test('only the push-pco function writes to Planning Center and it never sends em
   assert.match(core, /plans\/\$\{encodeURIComponent\(planId\)\}\/team_members/);
   assert.match(core, /prepare_notification: true/);
   assert.ok(!/send_scheduling|scheduling_emails|email_templates|notification_sent_at|notification_prepared_at/.test(core), 'no email or notification endpoint');
-  // The only other write in the core is the Supabase schedules PATCH (mark pushed).
-  assert.equal((core.match(/method:\s*'(PUT|PATCH|DELETE)'/g) || []).length, 1, 'only the Supabase pushed marker');
+  // Other writes: two Supabase schedules PATCHes (push marker and undo marker)
+  // and one Planning Center DELETE for undo only, which targets a saved team
+  // member id.
   const pcoWrites = [...core.matchAll(/method:\s*'(POST|PUT|PATCH|DELETE)'/g)].map((m) => m[1]);
-  assert.deepEqual(pcoWrites.sort(), ['PATCH', 'POST']);
+  assert.deepEqual(pcoWrites.sort(), ['DELETE', 'PATCH', 'PATCH', 'POST']);
+  assert.equal((core.match(/method:\s*'DELETE'/g) || []).length, 1, 'undo removes one saved plan team member');
+  assert.equal((core.match(/method:\s*'POST'/g) || []).length, 1, 'push only adds team members');
+  assert.ok(!/method:\s*'PUT'/.test(core), 'nothing replaces an existing person');
+  assert.match(core, /async function deleteTeamMember\(/);
+  assert.match(core, /team_members\/\$\{encodeURIComponent\(teamMemberId\)\}`/);
   assert.ok(!/fetchImpl\([^)]*pco[^)]*PATCH/.test(core));
 
   // Single-file copy for dashboard paste: no imports or exports, same logic.

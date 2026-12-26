@@ -20,7 +20,10 @@ export const PUSH_NO_PROPOSAL_MESSAGE = 'There is no saved proposal for this mon
 export const PUSH_EMPTY_MESSAGE = 'This proposal has no people to push.';
 export const PUSH_WRITE_REFUSED_MESSAGE = 'Planning Center did not allow the change. Ask your admin to check the Planning Center connection.';
 export const PUSH_PAST_MONTH_MESSAGE = "You can't push a past month. Check the year.";
+export const PAST_MONTH_PICK_MESSAGE = "You can't pick a past month. Check the year.";
 export const MONTH_PAST_WARNING_TAIL = 'Check the year.';
+export const UNDO_NOTHING_MESSAGE = 'There is nothing to undo for this proposal.';
+export const UNDO_FAILED_MESSAGE = 'Could not undo the push. Try again in a minute.';
 export const PCO_NOTE = 'Existing plan in Planning Center';
 export const AV_HIDDEN_NOTE = 'AV positions hidden for this folder.';
 export const NOT_REFRESHED_NOTE = 'This month has not been refreshed from Planning Center recently.';
@@ -525,12 +528,111 @@ export function pushConfirmMessage({ people, plans, campus } = {}) {
   return `Push ${p} ${p === 1 ? 'person' : 'people'} to ${n} ${c} ${n === 1 ? 'plan' : 'plans'}? Requests will still need to go out from Planning Center.`;
 }
 
+// Every person in the proposal with their plan date, grouped by plan in plan
+// order. Used by the confirm popup so the leader sees every name and date.
+export function pushConfirmGroups(proposal, scheduleOverride) {
+  const list = proposalAssignments(proposal, scheduleOverride);
+  const rows = Array.isArray(proposal && proposal.rows) ? proposal.rows : [];
+  const metaByKey = new Map();
+  for (const r of rows) {
+    const planId = String((r && (r.planId || r.id || r.key)) || '').trim();
+    const key = String((r && (r.key || r.planId || r.id)) || '').trim();
+    const date = String((r && r.date) || '');
+    const label = collapse(r && r.label) || (date ? dateParts(date).label : key);
+    if (key) metaByKey.set(key, { date, label });
+    if (planId) metaByKey.set(planId, { date, label });
+  }
+  const groups = [];
+  const byPlan = new Map();
+  for (const a of list) {
+    const meta = metaByKey.get(a.key) || metaByKey.get(a.planId) || { date: a.date, label: a.date ? dateParts(a.date).label : a.planId };
+    if (!byPlan.has(a.planId)) {
+      const g = { planId: a.planId, date: meta.date, label: meta.label, people: [] };
+      byPlan.set(a.planId, g);
+      groups.push(g);
+    }
+    byPlan.get(a.planId).people.push({ name: a.name, position: a.position });
+  }
+  return groups;
+}
+
+// Full confirm text before a push: the counts line, the Planning Center
+// reminder, then every person with their plan date in a short list that reads
+// well on a phone.
+export function pushConfirmText({ people, plans, campus, groups } = {}) {
+  const head = pushConfirmMessage({ people, plans, campus });
+  const lines = [];
+  for (const g of Array.isArray(groups) ? groups : []) {
+    if (!g || !Array.isArray(g.people) || !g.people.length) continue;
+    lines.push('');
+    lines.push(String(g.label || g.date || g.planId || 'Plan'));
+    for (const p of g.people) {
+      lines.push(`- ${p.name}, ${p.position}`);
+    }
+  }
+  return lines.length ? `${head}\n${lines.join('\n')}` : head;
+}
+
 // Plain summary after a push: added, already there, skipped.
 export function pushSummaryMessage(added, already, skipped) {
   const a = Math.max(0, Number(added) || 0);
   const b = Math.max(0, Number(already) || 0);
   const s = Math.max(0, Number(skipped) || 0);
   return `Added ${a} ${a === 1 ? 'person' : 'people'}. ${b} already there. ${s} skipped.`;
+}
+
+// Confirm text before undo: says how many people the last push added, lists
+// each one with their date and position, and says everyone else stays.
+export function undoConfirmText(addedMembers = []) {
+  const list = (Array.isArray(addedMembers) ? addedMembers : []).filter(Boolean);
+  const n = list.length;
+  const lines = [
+    `Remove ${n} ${n === 1 ? 'person' : 'people'} that the last push added to Planning Center?`,
+    'Only those people will be removed. Everyone else on each plan stays.',
+  ];
+  const byDate = new Map();
+  for (const m of list) {
+    const date = collapse(m.date);
+    const label = date ? dateParts(date).label : 'Plan';
+    if (!byDate.has(label)) byDate.set(label, []);
+    byDate.get(label).push(m);
+  }
+  for (const [label, items] of byDate) {
+    lines.push('');
+    lines.push(label);
+    for (const m of items) {
+      lines.push(`- ${collapse(m.name) || 'Person'}, ${collapse(m.position) || 'Team'}`);
+    }
+  }
+  return lines.join('\n');
+}
+
+// Plain summary after undo: removed, already gone, skipped.
+export function undoSummaryMessage(removed, alreadyGone, failed) {
+  const r = Math.max(0, Number(removed) || 0);
+  const g = Math.max(0, Number(alreadyGone) || 0);
+  const f = Math.max(0, Number(failed) || 0);
+  return `Removed ${r} ${r === 1 ? 'person' : 'people'} from Planning Center. ${g} already removed there. ${f} skipped.`;
+}
+
+// Map the undo response from push-pco to plain words and a short result.
+export function undoStateView(resp) {
+  const failed = Array.isArray(resp && resp.failed) ? resp.failed.filter(Boolean) : [];
+  if (!resp || resp.not_deployed || resp.code === 'not_set_up') {
+    return { ok: false, message: PUSH_NOT_SETUP_MESSAGE, removed: 0, alreadyGone: 0, failed, cleared: false };
+  }
+  const removed = Math.max(0, Number(resp.removed) || 0);
+  const alreadyGone = Math.max(0, Number(resp.already_gone) || 0);
+  const cleared = !!resp.cleared;
+  if (!resp.ok) {
+    let message = UNDO_FAILED_MESSAGE;
+    if (resp.code === 'forbidden') message = PUSH_FORBIDDEN_MESSAGE;
+    else if (resp.code === 'wrong_campus') message = PUSH_WRONG_CAMPUS_MESSAGE;
+    else if (resp.code === 'nothing_to_undo') message = UNDO_NOTHING_MESSAGE;
+    else if (resp.code === 'write_forbidden') message = PUSH_WRITE_REFUSED_MESSAGE;
+    return { ok: false, message, removed, alreadyGone, failed, cleared };
+  }
+  return { ok: true, message: undoSummaryMessage(removed, alreadyGone, failed.length), removed, alreadyGone, failed, cleared };
 }
 
 // Map the push-pco function response to plain words and a short result.
