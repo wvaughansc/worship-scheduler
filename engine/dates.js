@@ -129,8 +129,8 @@ export function dateParts(date) {
   };
 }
 
-// Default month for a scheduled run: next month in the church time zone.
-export function defaultPlanMonth(now = new Date(), timeZone = DEFAULT_TZ) {
+// Current YYYY-MM month in the church time zone.
+export function currentMonth(now = new Date(), timeZone = DEFAULT_TZ) {
   const parts = new Intl.DateTimeFormat('en-CA', {
     timeZone,
     year: 'numeric',
@@ -138,5 +138,22 @@ export function defaultPlanMonth(now = new Date(), timeZone = DEFAULT_TZ) {
   }).formatToParts(now);
   const y = Number(parts.find((p) => p.type === 'year').value);
   const m = Number(parts.find((p) => p.type === 'month').value);
-  return nextMonth(`${y}-${pad2(m)}`);
+  return `${y}-${pad2(m)}`;
+}
+
+// True when a YYYY-MM month is before the current month in the church time
+// zone. Invalid months return false; callers validate the format first.
+export function isPastMonth(month, now = new Date(), timeZone = DEFAULT_TZ) {
+  if (!/^\d{4}-\d{2}$/.test(String(month || ''))) return false;
+  return String(month) < currentMonth(now, timeZone);
+}
+
+// Default month for a scheduled run: next month in the church time zone.
+export function defaultPlanMonth(now = new Date(), timeZone = DEFAULT_TZ) {
+  return nextMonth(currentMonth(now, timeZone));
+}
+
+// Default month when the Schedule tab opens: the next upcoming month.
+export function defaultScheduleMonth(now = new Date(), timeZone = DEFAULT_TZ) {
+  return nextMonth(currentMonth(now, timeZone));
 }

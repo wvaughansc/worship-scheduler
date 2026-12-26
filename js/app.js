@@ -9,7 +9,7 @@ import {
   checkSchedule,
   scheduleToText,
 } from '../engine/engine.js';
-import { localTime, monthLabel, parseMonth } from '../engine/dates.js';
+import { localTime, monthLabel, parseMonth, defaultScheduleMonth } from '../engine/dates.js';
 import {
   FREQUENCIES,
   PAIR_RULES,
@@ -45,7 +45,10 @@ import {
   PLANS_FETCH_FAILED_MESSAGE,
   PLANS_BUSY_MESSAGE,
   PUSH_EMPTY_MESSAGE,
+  PUSH_PAST_MONTH_MESSAGE,
   pushGuard,
+  pushMonthGuard,
+  monthPastWarning,
   pushConfirmMessage,
   pushCounts,
   pushStateView,
@@ -157,11 +160,6 @@ function setupHtml() {
     <div class="setup">
       <p>This page is not set up yet. Ask your admin to finish setup.</p>
     </div>`;
-}
-
-function currentMonth() {
-  const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit' }).formatToParts(new Date());
-  return `${parts.find((p) => p.type === 'year').value}-${parts.find((p) => p.type === 'month').value}`;
 }
 
 // ---------- Access helpers ----------
@@ -643,13 +641,17 @@ function recommendationHtml(s) {
 function scheduleControlsHtml() {
   const editable = canEdit();
   const busy = !!(state.run && state.run.phase === 'building' && state.run.key === `${state.folder.id}|${state.month}`);
+  const chosen = monthLabel(state.month);
+  const pastWarning = monthPastWarning(state.month);
   return `<section class="card">
-      <h2>${esc(state.folder.name)} — ${esc(monthLabel(state.month))}</h2>
+      <h2>${esc(state.folder.name)} — ${esc(chosen)}</h2>
       <div class="toolbar sched-controls">
         <label class="picker"><span>Month</span><input type="month" id="monthInput" value="${esc(state.month)}" data-change="schedule-month" aria-label="Month"></label>
+        <strong class="month-chosen" id="monthChosen" aria-live="polite">${esc(chosen)}</strong>
         ${editable ? `<button class="btn" type="button" id="runBtn" data-action="run-schedule" ${busy ? 'disabled' : ''}>${busy ? 'Building…' : 'Run'}</button>` : ''}
         <span class="run-status" id="runStatus" role="status"></span>
       </div>
+      ${pastWarning ? `<p class="banner bad month-past" id="monthPastWarning" role="status" style="margin:0 0 8px">${esc(pastWarning)}</p>` : ''}
       <p class="hint" style="margin:0">${editable
         ? 'Press Run to build a fresh proposal from current Planning Center plans, blockouts, other assignments and this folder\'s rules. A run replaces the proposal; saved changes are kept under Previous versions.'
         : 'A leader with edit access for this folder can build a new proposal.'}</p>
@@ -705,6 +707,7 @@ function scheduleTableViewHtml(s, view) {
         <span class="hint" id="editNote" style="margin:0">${s.row && s.row.manual_edits ? 'Showing saved edits.' : 'Showing the generated proposal.'}</span>
       </div>
       ${editable && s.row && guard && !guard.allowed ? `<p class="hint" style="margin:0 0 8px">${esc(guard.message)}</p>` : ''}
+      ${editable && s.row && !pushMonthGuard(state.month).allowed ? `<p class="hint" style="margin:0 0 8px">${esc(PUSH_PAST_MONTH_MESSAGE)}</p>` : ''}
       <div id="scheduleTableBox">${scheduleTableHtml(model, s)}</div>
       <details style="margin-top:10px">
         <summary style="cursor:pointer;color:var(--navy);font-weight:600">Copy-ready table</summary>
@@ -1706,6 +1709,11 @@ async function onClick(e) {
         toast(guard.message || 'Only your home campus can be pushed to Planning Center.', 'bad');
         return;
       }
+      const monthGuard = pushMonthGuard(state.month);
+      if (!monthGuard.allowed) {
+        toast(monthGuard.message, 'bad');
+        return;
+      }
       const counts = pushCounts(s.data, s.schedule);
       if (!counts.people) {
         toast(PUSH_EMPTY_MESSAGE, 'bad');
@@ -2250,7 +2258,7 @@ async function boot() {
       wireGate();
       return;
     }
-    state.month = currentMonth();
+    state.month = defaultScheduleMonth();
     const params = new URLSearchParams(location.search);
     if (params.get('month') && /^\d{4}-\d{2}$/.test(params.get('month'))) state.month = params.get('month');
     if (params.get('tab')) state.tab = params.get('tab');
@@ -2259,7 +2267,7 @@ async function boot() {
     if (params.get('folder') && allowed.some((f) => f.id === params.get('folder'))) {
       state.folder = allowed.find((f) => f.id === params.get('folder'));
     }
-    try { parseMonth(state.month); } catch (e) { state.month = currentMonth(); }
+    try { parseMonth(state.month); } catch (e) { state.month = defaultScheduleMonth(); }
     showApp();
     initShell();
     await showTab();

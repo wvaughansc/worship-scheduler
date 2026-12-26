@@ -3,7 +3,7 @@
 // permission check, the replace-with-manual-edits guard, and plain status text.
 // No DOM and no network, so they can be tested and reused on the page.
 
-import { dateParts } from './dates.js';
+import { dateParts, isPastMonth, monthLabel } from './dates.js';
 import { isAvPosition } from './av.js';
 
 export const NO_PLANS_MESSAGE =
@@ -19,6 +19,8 @@ export const PUSH_WRONG_CAMPUS_MESSAGE = 'Only your home campus can be pushed to
 export const PUSH_NO_PROPOSAL_MESSAGE = 'There is no saved proposal for this month.';
 export const PUSH_EMPTY_MESSAGE = 'This proposal has no people to push.';
 export const PUSH_WRITE_REFUSED_MESSAGE = 'Planning Center did not allow the change. Ask your admin to check the Planning Center connection.';
+export const PUSH_PAST_MONTH_MESSAGE = "You can't push a past month. Check the year.";
+export const MONTH_PAST_WARNING_TAIL = 'Check the year.';
 export const PCO_NOTE = 'Existing plan in Planning Center';
 export const AV_HIDDEN_NOTE = 'AV positions hidden for this folder.';
 export const NOT_REFRESHED_NOTE = 'This month has not been refreshed from Planning Center recently.';
@@ -465,6 +467,22 @@ export function pushGuard(allow, folderId, folders = []) {
   return { allowed: true, code: '', message: '', campus: collapse(folderCampusLabel(folder)) };
 }
 
+// Refuse a push for any month before the current month in the church time
+// zone (America/New_York). Same rule as the push-pco function core.
+export function pushMonthGuard(month, now = new Date()) {
+  if (isPastMonth(month, now)) {
+    return { allowed: false, code: 'past_month', message: PUSH_PAST_MONTH_MESSAGE };
+  }
+  return { allowed: true, code: '', message: '' };
+}
+
+// Plain warning shown next to the month picker when the chosen month is past.
+// Shows the year in words so a wrong year is easy to spot.
+export function monthPastWarning(month, now = new Date()) {
+  if (!isPastMonth(month, now)) return '';
+  return `You picked ${monthLabel(month)}, which is in the past. ${MONTH_PAST_WARNING_TAIL}`;
+}
+
 // One entry per person slot in a proposal, in plan date order. Shadow
 // positions and blank names are left out. Same rule as the push-pco core.
 export function proposalAssignments(proposal, scheduleOverride) {
@@ -531,6 +549,7 @@ export function pushStateView(resp) {
     else if (resp.code === 'no_proposal') message = PUSH_NO_PROPOSAL_MESSAGE;
     else if (resp.code === 'empty') message = PUSH_EMPTY_MESSAGE;
     else if (resp.code === 'write_forbidden') message = PUSH_WRITE_REFUSED_MESSAGE;
+    else if (resp.code === 'past_month') message = PUSH_PAST_MONTH_MESSAGE;
     return { ok: false, message, added, already, failed, pushedAt };
   }
   return { ok: true, message: pushSummaryMessage(added, already, failed.length), added, already, failed, pushedAt };

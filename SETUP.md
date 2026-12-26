@@ -148,7 +148,7 @@ The **Push to PCO** button on a saved proposal needs a third Edge Function, `pus
    ```
    (Update the GitHub Actions secrets too, so sync and month-plans keep working.)
 4. Test: sign in as an editor on your home folder, open a month with a saved proposal, make any changes and press **Save changes**, then press **Push to PCO**. Confirm the prompt. The result box shows added, already there and skipped with names and reasons; the proposal then shows "Pushed to Planning Center" with the date and time. Pushing never sends request emails: open Planning Center and send the scheduling emails there.
-5. Guard rails: only editors can push, and only to a folder on the same campus as their home folder (Greer). **Delete proposal** needs no function; it deletes the saved proposal row with the editor's own sign-in.
+5. Guard rails: only editors can push, only to a folder on the same campus as their home folder (Greer), and never for a past month (compared with the current month in America/New_York). A past month shows "You can't push a past month. Check the year." and makes no Planning Center call. The month picker shows the chosen month in plain words (for example, "March 2027") and warns when the month is in the past. **Delete proposal** needs no function; it deletes the saved proposal row with the editor's own sign-in.
 
 ## 6. Turn on GitHub Pages
 

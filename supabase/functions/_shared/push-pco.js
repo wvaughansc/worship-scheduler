@@ -21,6 +21,7 @@ const WRONG_CAMPUS = 'Only your home campus can be pushed to Planning Center. En
 const NO_PROPOSAL = 'There is no saved proposal for this month.';
 const EMPTY = 'This proposal has no people to push.';
 const WRITE_REFUSED = 'Planning Center did not allow the change. Ask your admin to check the Planning Center connection.';
+const PAST_MONTH = "You can't push a past month. Check the year.";
 
 const PCO_ATTEMPTS = 3;
 const PCO_RETRY_BASE_MS = 250;
@@ -93,6 +94,23 @@ export function canEditFolder(allow, folderId, folders) {
     ? allow.home_folder
     : (((allowed.find((f) => f.enabled) || allowed[0]) || {}).id || '');
   return home === folderId;
+}
+
+// Current YYYY-MM month in the church time zone (America/New_York).
+export function currentMonthInTz(nowMs, timeZone = 'America/New_York') {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+  }).formatToParts(new Date(nowMs));
+  return `${parts.find((p) => p.type === 'year').value}-${parts.find((p) => p.type === 'month').value}`;
+}
+
+// True when a YYYY-MM month is before the current month in the church time
+// zone. Past months cannot be pushed. Same rule as the page helper.
+export function isPastMonth(month, nowMs, timeZone = 'America/New_York') {
+  if (!/^\d{4}-\d{2}$/.test(String(month || ''))) return false;
+  return String(month) < currentMonthInTz(nowMs, timeZone);
 }
 
 // Only the home campus can be pushed. The home campus comes from the leader's
@@ -343,6 +361,10 @@ export async function handlePushPco(req, deps = {}) {
   const guard = pushGuard(allow, folderId, folders);
   if (!guard.allowed) {
     return fail(guard.code, guard.message, guard.code === 'forbidden' ? 403 : 200);
+  }
+  // Refuse past months before any proposal read or Planning Center call.
+  if (isPastMonth(month, now())) {
+    return fail('past_month', PAST_MONTH);
   }
   const folder = folders.find((f) => f && String(f.id) === folderId) || {};
 

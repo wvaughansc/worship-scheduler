@@ -422,7 +422,7 @@ test('push-pco guards: read-only users, other campuses, and missing or empty pro
   const viewer = { ...allowAdmin(), role: 'viewer' };
   {
     const { fetchImpl, calls } = setup({ allow: viewer });
-    const res = await handlePushPco(request(), { fetchImpl, env: ENV });
+    const res = await handlePushPco(request(), { fetchImpl, env: ENV, now: () => Date.parse('2026-12-26T14:00:00Z') });
     assert.equal(res.status, 403);
     const body = await res.json();
     assert.equal(body.code, 'forbidden');
@@ -431,7 +431,7 @@ test('push-pco guards: read-only users, other campuses, and missing or empty pro
   }
   {
     const { fetchImpl, calls } = setup({ row: proposalRow({ folder_id: SPARTANBURG }) });
-    const res = await handlePushPco(request(SPARTANBURG), { fetchImpl, env: ENV });
+    const res = await handlePushPco(request(SPARTANBURG), { fetchImpl, env: ENV, now: () => Date.parse('2026-12-26T14:00:00Z') });
     const body = await res.json();
     assert.equal(body.ok, false);
     assert.equal(body.code, 'wrong_campus');
@@ -440,7 +440,7 @@ test('push-pco guards: read-only users, other campuses, and missing or empty pro
   }
   {
     const { fetchImpl, calls } = setup({ row: null });
-    const res = await handlePushPco(request(), { fetchImpl, env: ENV });
+    const res = await handlePushPco(request(), { fetchImpl, env: ENV, now: () => Date.parse('2026-12-26T14:00:00Z') });
     const body = await res.json();
     assert.equal(body.ok, false);
     assert.equal(body.code, 'no_proposal');
@@ -451,7 +451,7 @@ test('push-pco guards: read-only users, other campuses, and missing or empty pro
     const empty = proposalRow();
     empty.data.schedule = {};
     const { fetchImpl, calls } = setup({ row: empty });
-    const res = await handlePushPco(request(), { fetchImpl, env: ENV });
+    const res = await handlePushPco(request(), { fetchImpl, env: ENV, now: () => Date.parse('2026-12-26T14:00:00Z') });
     const body = await res.json();
     assert.equal(body.ok, false);
     assert.equal(body.code, 'empty');
@@ -465,6 +465,7 @@ test('push-pco reports a missing Planning Center secret as not set up', async ()
   const res = await handlePushPco(request(), {
     fetchImpl,
     env: { SUPABASE_URL: 'https://proj.test', SUPABASE_ANON_KEY: 'anon-key', SUPABASE_SERVICE_ROLE_KEY: 'service-key', PCO_CLIENT_ID: 'pco-id', PCO_CLIENT_SECRET: '' },
+    now: () => Date.parse('2026-12-26T14:00:00Z'),
   });
   const body = await res.json();
   assert.equal(body.ok, false);
