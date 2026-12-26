@@ -215,6 +215,40 @@ export class PcoClient {
     });
   }
 
+  // Planning Center team names for each position in this service type.
+  // Returns { "Audio": ["Audio/Visual"], "Drums": ["Band"], ... }.
+  async positionTeams(serviceTypeId) {
+    const out = {};
+    const teamNameById = new Map();
+    let teams = [];
+    let positions = [];
+    try {
+      teams = await this.getAll(`/service_types/${serviceTypeId}/teams`);
+    } catch (err) {
+      return out;
+    }
+    for (const team of teams) {
+      const id = String(team.id);
+      const name = String((team.attributes && team.attributes.name) || '').replace(/\s+/g, ' ').trim();
+      if (id && name) teamNameById.set(id, name);
+    }
+    try {
+      positions = await this.getAll(`/service_types/${serviceTypeId}/team_positions`);
+    } catch (err) {
+      positions = [];
+    }
+    for (const tp of positions) {
+      const name = String((tp.attributes && tp.attributes.name) || '').replace(/\s+/g, ' ').trim();
+      const rel = tp.relationships || {};
+      const teamId = rel.team && rel.team.data ? String(rel.team.data.id) : '';
+      const teamName = teamNameById.get(teamId) || '';
+      if (!name || !teamName) continue;
+      if (!out[name]) out[name] = [];
+      if (!out[name].includes(teamName)) out[name].push(teamName);
+    }
+    return out;
+  }
+
   // Everyone on the folder's teams, with the positions they are assigned to.
   async roster(serviceTypeId) {
     const peopleById = new Map();

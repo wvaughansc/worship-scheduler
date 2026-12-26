@@ -46,6 +46,19 @@ begin
 end
 $$;
 
+-- Planning Center team names per position for this folder, filled by the sync.
+-- Example: {"Audio": ["Audio/Visual"], "Drums": ["Band"]}.
+alter table public.service_types add column if not exists position_teams jsonb not null default '{}'::jsonb;
+
+-- Position categories per folder: {"Audio": "av", "Drums": "band", "Host": "other"}.
+-- Saved in the Rules tab and filled with auto guesses by the sync.
+create table if not exists public.position_categories (
+  folder_id text primary key references public.service_types(id) on delete cascade,
+  categories jsonb not null default '{}'::jsonb,
+  updated_at timestamptz not null default now(),
+  updated_by text
+);
+
 -- Who may sign in, which folders they can see, and whether they can edit.
 create table if not exists public.allowlist (
   email text primary key check (email = lower(email)),
@@ -292,6 +305,7 @@ alter table public.allowlist enable row level security;
 alter table public.pco_people enable row level security;
 alter table public.rules enable row level security;
 alter table public.rules_history enable row level security;
+alter table public.position_categories enable row level security;
 alter table public.schedules enable row level security;
 alter table public.schedule_plans enable row level security;
 alter table public.schedule_history enable row level security;
@@ -357,6 +371,23 @@ drop policy if exists "rules_history view allowed folders" on public.rules_histo
 create policy "rules_history view allowed folders" on public.rules_history
   for select to authenticated using (public.can_view_folder(folder_id));
 
+-- position_categories: read for allowed folders; editors and the service role write.
+drop policy if exists "position_categories view allowed folders" on public.position_categories;
+create policy "position_categories view allowed folders" on public.position_categories
+  for select to authenticated using (public.can_view_folder(folder_id));
+
+drop policy if exists "position_categories editor insert" on public.position_categories;
+create policy "position_categories editor insert" on public.position_categories
+  for insert to authenticated with check (public.can_edit_folder(folder_id));
+
+drop policy if exists "position_categories editor update" on public.position_categories;
+create policy "position_categories editor update" on public.position_categories
+  for update to authenticated using (public.can_edit_folder(folder_id)) with check (public.can_edit_folder(folder_id));
+
+drop policy if exists "position_categories editor delete" on public.position_categories;
+create policy "position_categories editor delete" on public.position_categories
+  for delete to authenticated using (public.can_edit_folder(folder_id));
+
 -- schedules
 drop policy if exists "schedules view allowed folders" on public.schedules;
 create policy "schedules view allowed folders" on public.schedules
@@ -399,7 +430,7 @@ create policy "schedule_history view allowed folders" on public.schedule_history
 -- ---------- Grants ----------
 
 grant usage on schema public to authenticated;
-grant select, insert, update, delete on public.service_types, public.allowlist, public.pco_people, public.rules, public.rules_history, public.schedules, public.schedule_plans, public.schedule_history to authenticated;
+grant select, insert, update, delete on public.service_types, public.allowlist, public.pco_people, public.rules, public.rules_history, public.position_categories, public.schedules, public.schedule_plans, public.schedule_history to authenticated;
 grant usage, select on all sequences in schema public to authenticated;
 
 -- The service role reads the allowlist and upserts schedule_plans from Edge Functions.
@@ -407,6 +438,7 @@ grant usage, select on all sequences in schema public to authenticated;
 grant usage on schema public to service_role;
 grant select on public.allowlist to service_role;
 grant select on public.service_types to service_role;
+grant select, insert, update, delete on public.position_categories to service_role;
 grant select, update on public.schedules to service_role;
 grant select, insert, update, delete on public.schedule_plans to service_role;
 

@@ -237,10 +237,9 @@ test('the page sends the Show AV state to the table model and docs list both pos
   assert.match(app, /ignoreAv: !!\(state\.folder && state\.folder\.ignore_av\)/);
   assert.match(app, /showAv: !!state\.showAv/);
   const readme = fs.readFileSync(path.join(root, 'README.md'), 'utf8');
-  const line = readme.split('\n').find((l) => l.startsWith('AV names are matched'));
-  assert.ok(line, 'README has the AV list paragraph');
-  assert.match(line, /\bDirector\b/);
-  assert.match(line, /Resource Download/);
-  assert.ok(!/Normal positions[^.]*\bDirector\b/.test(line), 'Director is no longer listed as normal');
-  assert.ok(!/Normal positions[^.]*Resource Download/.test(line), 'Resource Download is no longer listed as normal');
+  assert.match(readme, /engine\/av\.js[^\n]*Director, Resource Download/, 'README AV list has both positions');
+  assert.match(readme, /engine\/av\.js[^\n]*Director, Resource Download/, 'fallback AV names list both positions');
+  assert.match(readme, /Position categories[\s\S]*Director, Resource Download/, 'category docs mention both positions');
+  assert.ok(!/Normal positions[^.]*\bDirector\b/.test(readme), 'Director is no longer listed as normal');
+  assert.ok(!/Normal positions[^.]*Resource Download/.test(readme), 'Resource Download is no longer listed as normal');
 });

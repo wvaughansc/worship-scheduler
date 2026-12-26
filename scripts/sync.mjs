@@ -26,6 +26,11 @@ import {
 import { computeFolderAssignments } from '../engine/folders.js';
 import { buildFolderTree } from '../engine/campus.js';
 import { avIgnoreSeed } from '../engine/av.js';
+import {
+  effectivePositionCategories,
+  normalizeCategoryMap,
+  positionsFromPlans,
+} from '../engine/categories.js';
 import { greerRulesForFolder, emptyRules, migrateRules, isGreerAdultFolder } from '../engine/rules.js';
 import {
   defaultPlanMonth,
@@ -182,6 +187,7 @@ async function main() {
   }
   let folders;
   let ignoreAvColumn = true;
+  let positionTeamsColumn = true;
   if (db) {
     // The ignore_av column is added by sql/schema.sql. If it is not there yet,
     // skip that field instead of failing the whole run.
@@ -190,6 +196,13 @@ async function main() {
     } catch (err) {
       ignoreAvColumn = false;
       console.warn('service_types.ignore_av column is missing. Run sql/schema.sql to add it. AV filtering uses the run input only.');
+    }
+    // The position_teams column stores Planning Center team names per position.
+    try {
+      await db.get('service_types?select=position_teams&limit=1');
+    } catch (err) {
+      positionTeamsColumn = false;
+      console.warn('service_types.position_teams column is missing. Run sql/schema.sql to add it. Position categories use name matching only.');
     }
     const existing = await db.get('service_types?select=id,name,enabled&order=name.asc');
     const existingIds = new Set(existing.map((r) => r.id));
@@ -337,10 +350,26 @@ async function main() {
     ]).sort((a, b) => a.localeCompare(b));
     console.log(`Roster: ${roster.length}; positions: ${positionsFound.join(', ') || '(none)'}`);
 
+    // Planning Center team names per position (for example Band, Vocals,
+    // Audio/Visual). Used for the position category guesses in the Rules tab.
+    let positionTeams = {};
+    try {
+      positionTeams = await pco.positionTeams(serviceTypeId);
+    } catch (err) {
+      console.warn(`  position teams failed: ${err.message}`);
+    }
+    console.log(`Position teams: ${Object.keys(positionTeams).length} positions`);
+
     if (db) {
       await db.upsert(
         'service_types',
-        { id: serviceTypeId, roster, positions: positionsFound, last_synced_at: new Date().toISOString() },
+        {
+          id: serviceTypeId,
+          roster,
+          positions: positionsFound,
+          ...(positionTeamsColumn ? { position_teams: positionTeams } : {}),
+          last_synced_at: new Date().toISOString(),
+        },
         'id'
       );
     }
@@ -373,6 +402,43 @@ async function main() {
       }
       rulesRow = { ...rulesRow, rules, version: (rulesRow.version || 1) + 1 };
     }
+
+    // Position categories per folder: saved values win, missing positions get
+    // an auto guess from Planning Center teams and clear names. Auto guesses are
+    // saved so the build and the page use the same list.
+    let savedCategories = {};
+    if (db) {
+      try {
+        const catRows = await db.get(`position_categories?folder_id=eq.${encodeURIComponent(serviceTypeId)}&select=categories`);
+        savedCategories = catRows && catRows[0] ? catRows[0].categories || {} : {};
+      } catch (err) {
+        console.warn('position_categories table is missing. Run sql/schema.sql to add it. Builds use auto guesses only.');
+      }
+    }
+    const categoryInfo = effectivePositionCategories({
+      positions: uniq([...positionsFound, ...((rules && rules.positions) || [])]),
+      planPositions: positionsFromPlans(planRecords),
+      positionTeams,
+      saved: savedCategories,
+    });
+    const categories = categoryInfo.categories;
+    const savedNorm = normalizeCategoryMap(savedCategories);
+    const categoriesChanged = Object.keys(categories).some((pos) => savedNorm[pos] !== categories[pos])
+      || Object.keys(savedNorm).some((pos) => !(pos in categories));
+    if (db && categoriesChanged) {
+      try {
+        await db.upsert(
+          'position_categories',
+          { folder_id: serviceTypeId, categories, updated_by: 'github-action', updated_at: new Date().toISOString() },
+          'folder_id'
+        );
+      } catch (err) {
+        console.warn(`  could not save position categories: ${err.message}`);
+      }
+    }
+    const avCount = Object.values(categories).filter((c) => c === 'av').length;
+    const bandCount = Object.values(categories).filter((c) => c === 'band').length;
+    console.log(`Position categories: ${avCount} AV, ${bandCount} Band, ${Object.keys(categories).length - avCount - bandCount} Other`);
 
     // Save this month's plans (read-only display in the app). Done even when the
     // month has no plans, so the app can say so plainly.
@@ -444,6 +510,7 @@ async function main() {
       folder: { id: serviceTypeId, name: folder.name, ignore_av: ignoreAv },
       ignoreAv,
       plans: planRecords,
+      positionCategories: categories,
       roster,
       peopleData,
       rules,

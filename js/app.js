@@ -74,6 +74,12 @@ import {
   runStateView,
 } from '../engine/schedule-view.js';
 import { buildAiPrompt } from '../engine/ai-prompt.js';
+import {
+  POSITION_CATEGORIES,
+  effectivePositionCategories,
+  normalizeCategory,
+  positionsFromPlans,
+} from '../engine/categories.js';
 import { teamPeople, splitRulePeople, searchPeople, teamNote } from '../engine/rules-view.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -118,6 +124,7 @@ const state = {
   schedMode: 'proposed',
   schedViewKey: '',
   showAv: true,
+  positionCategories: {},
   pushKey: '',
   pushResult: null,
 };
@@ -288,14 +295,15 @@ async function loadSchedule() {
   const folder = state.folder;
   const month = state.month;
   $('#main').innerHTML = '<div class="card"><p class="muted">Loading schedule…</p></div>';
-  let schedRows, ruleRows, folderRows, planRows, historyRows;
+  let schedRows, ruleRows, folderRows, planRows, historyRows, categoryRows;
   try {
-    [schedRows, ruleRows, folderRows, planRows, historyRows] = await Promise.all([
+    [schedRows, ruleRows, folderRows, planRows, historyRows, categoryRows] = await Promise.all([
       state.api.select('schedules', `folder_id=eq.${enc(folder.id)}&month=eq.${enc(month)}&select=*`),
       state.api.select('rules', `folder_id=eq.${enc(folder.id)}&select=*`),
       state.api.select('service_types', `id=eq.${enc(folder.id)}&select=*`),
       state.api.select('schedule_plans', `folder_id=eq.${enc(folder.id)}&month=eq.${enc(month)}&select=*`).catch(() => []),
       state.api.select('schedule_history', `folder_id=eq.${enc(folder.id)}&month=eq.${enc(month)}&select=*&order=saved_at.desc,id.desc&limit=10`).catch(() => []),
+      state.api.select('position_categories', `folder_id=eq.${enc(folder.id)}&select=*`).catch(() => []),
     ]);
   } catch (err) {
     // A real failure to load the visible month: show a clear, specific error.
@@ -314,6 +322,19 @@ async function loadSchedule() {
   const row = schedRows && schedRows[0] ? schedRows[0] : null;
   const rulesRow = ruleRows && ruleRows[0] ? ruleRows[0] : null;
   const planMonth = planRows && planRows[0] ? planRows[0] : null;
+  // Position categories for this folder: saved values win, then guesses from
+  // Planning Center teams and clear names. Used by the table and live checks.
+  const savedCategories = categoryRows && categoryRows[0] ? categoryRows[0].categories || {} : {};
+  const categoryInfo = effectivePositionCategories({
+    positions: uniq([
+      ...(folder.positions || []),
+      ...((rulesRow && rulesRow.rules && rulesRow.rules.positions) || []),
+    ]),
+    planPositions: planMonth ? positionsFromPlans(planMonth.plans) : [],
+    positionTeams: folder.position_teams || {},
+    saved: savedCategories,
+  });
+  state.positionCategories = categoryInfo.categories;
   state.planMonth = planMonth;
   state.scheduleHistory = historyRows || [];
   // Fetch live Planning Center plans when the month is missing or stale.
@@ -347,7 +368,7 @@ async function loadSchedule() {
   }
   const data = row.data || {};
   const rules = rulesRow ? rulesRow.rules : data.rules || emptyRules(folder, { positions: folder.positions || [] });
-  const ctx = hydrateContext(data, rules, { ignoreAv: !!folder.ignore_av });
+  const ctx = hydrateContext(data, rules, { ignoreAv: !!folder.ignore_av, positionCategories: state.positionCategories });
   const schedule = clone(row.manual_edits || data.schedule || {});
   const checked = checkSchedule(schedule, ctx);
   state.sched = { row, rulesRow, folder, data, rules, ctx, schedule, checked, dirty: false, planMonth, scheduleHistory: state.scheduleHistory };
@@ -549,6 +570,7 @@ function scheduleModelFor(s, mode) {
     schedule: (s && s.schedule) || {},
     ignoreAv: !!(state.folder && state.folder.ignore_av),
     showAv: !!state.showAv,
+    positionCategories: state.positionCategories || {},
   });
 }
 
@@ -1095,7 +1117,11 @@ function allPeopleNames() {
 }
 function allowedPositions() {
   const rv = state.rulesView;
-  return uniq([...(state.folder.positions || []), ...((rv && rv.edit.positions) || [])]);
+  return uniq([
+    ...(state.folder.positions || []),
+    ...((rv && rv.edit.positions) || []),
+    ...((rv && rv.positionCatalog) || []),
+  ]);
 }
 function validationOptions() {
   return {
@@ -1110,14 +1136,28 @@ function validationOptions() {
 async function loadRules() {
   const folder = state.folder;
   $('#main').innerHTML = '<div class="card"><p class="muted">Loading rules…</p></div>';
-  const [ruleRows, folderRows] = await Promise.all([
+  const [ruleRows, folderRows, categoryRows, planRows] = await Promise.all([
     state.api.select('rules', `folder_id=eq.${enc(folder.id)}&select=*`),
     state.api.select('service_types', `id=eq.${enc(folder.id)}&select=*`),
+    state.api.select('position_categories', `folder_id=eq.${enc(folder.id)}&select=*`).catch(() => []),
+    state.api.select('schedule_plans', `folder_id=eq.${enc(folder.id)}&month=eq.${enc(state.month)}&select=*`).catch(() => []),
   ]);
   if (folderRows && folderRows[0]) Object.assign(folder, folderRows[0]);
   await ensurePcoPeople();
   const saved = ruleRows && ruleRows[0] ? ruleRows[0] : null;
   const base = saved ? clone(migrateRules(saved.rules, folder)) : emptyRules(folder, { positions: folder.positions || [] });
+  // Position list and categories for this folder. Include every position from
+  // Planning Center teams, the rules file and the month's plans, so new or
+  // uncategorized positions still show up and stay in every dropdown.
+  const planPositions = planRows && planRows[0] ? positionsFromPlans(planRows[0].plans) : [];
+  const savedCategories = categoryRows && categoryRows[0] ? categoryRows[0].categories || {} : {};
+  const categoryInfo = effectivePositionCategories({
+    positions: uniq([...(folder.positions || []), ...((base && base.positions) || [])]),
+    planPositions,
+    positionTeams: folder.position_teams || {},
+    saved: savedCategories,
+  });
+  state.positionCategories = clone(categoryInfo.categories);
   state.rulesView = {
     savedRow: saved,
     saved: clone(base),
@@ -1128,6 +1168,12 @@ async function loadRules() {
     searchQuery: '',
     promptText: '',
     promptCopied: false,
+    categoryRow: categoryRows && categoryRows[0] ? categoryRows[0] : null,
+    categories: clone(categoryInfo.categories),
+    categoriesInitial: clone(categoryInfo.categories),
+    categoryMeta: categoryInfo.guesses || {},
+    categoryTeams: categoryInfo.teams || {},
+    positionCatalog: categoryInfo.positions || [],
   };
   renderRules();
 }
@@ -1227,6 +1273,45 @@ function optionList(items, selected, emptyLabel) {
   return html;
 }
 
+function categoryEffectText(categories) {
+  const list = Object.entries(categories || {});
+  const av = list.filter(([, c]) => c === 'av').map(([p]) => p);
+  const band = list.filter(([, c]) => c === 'band').map(([p]) => p);
+  return `AV positions: ${av.join(', ') || 'none'}. Band positions: ${band.join(', ') || 'none'}. Other positions stay normal.`;
+}
+
+function categoryRowsHtml() {
+  const rv = state.rulesView;
+  const editable = canEdit();
+  const dis = editable ? '' : 'disabled';
+  const positions = rv.positionCatalog || [];
+  if (!positions.length) {
+    return '<p class="muted">No positions from Planning Center yet. Run the schedule or refresh folder data first.</p>';
+  }
+  return `<div class="cat-list">${positions
+    .map((pos) => {
+      const value = (rv.categories && rv.categories[pos]) || 'other';
+      const teams = (rv.categoryTeams && rv.categoryTeams[pos]) || [];
+      const meta = rv.categoryMeta && rv.categoryMeta[pos] ? rv.categoryMeta[pos] : {};
+      const teamText = teams.length
+        ? `Planning Center team: ${teams.join(', ')}`
+        : meta.source === 'saved'
+          ? 'Saved category'
+          : 'No Planning Center team match; guessed from the name';
+      return `<div class="cat-row">
+          <div class="cat-name">
+            <strong>${esc(pos)}</strong>
+            <div class="hint cat-team">${esc(teamText)}</div>
+          </div>
+          <label class="cat-pick">
+            <span class="muted small">Category</span>
+            <select data-change="position-category" data-position="${esc(pos)}" ${dis} aria-label="Category for ${esc(pos)}">${optionList(POSITION_CATEGORIES, value)}</select>
+          </label>
+        </div>`;
+    })
+    .join('')}</div>`;
+}
+
 function renderRules() {
   const rv = state.rulesView;
   if (!rv) return;
@@ -1286,6 +1371,7 @@ function renderRules() {
     .join('');
 
   const defaults = rv.edit.defaults || { frequency: DEFAULT_FREQUENCY, noBackToBack: true };
+  const categoriesDirty = JSON.stringify(rv.categories || {}) !== JSON.stringify(rv.categoriesInitial || {});
 
   let html = readOnlyBanner();
   html += `
@@ -1307,6 +1393,17 @@ function renderRules() {
       <div class="toolbar">
         <label class="checkbox-line">Default: <select data-change="default-rule" data-field="frequency" ${dis}>${optionList(FREQUENCIES, defaults.frequency || DEFAULT_FREQUENCY)}</select></label>
         <label class="checkbox-line"><input type="checkbox" data-change="default-rule" data-field="noBackToBack" ${defaults.noBackToBack !== false ? 'checked' : ''} ${dis}> No back-to-back services (7 days apart or less)</label>
+      </div>
+    </section>
+
+    <section class="card" id="positionCategoriesCard">
+      <h2>Position categories</h2>
+      <p class="hint">Each position in this folder is AV, Band or Other. AV positions are hidden when Show AV positions is off, and Greer builds leave AV positions out of the plan, conflicts and workload when the folder ignores AV. Band positions are the band and vocal roles. Other positions stay normal. The first guess comes from the Planning Center team, then from the position name. Change any row, then press Save categories. New Planning Center positions appear here on the next load as Other if there is no guess.</p>
+      <p class="hint" id="catEffectNote">${esc(categoryEffectText(rv.categories || {}))}</p>
+      ${categoryRowsHtml()}
+      <div class="toolbar">
+        ${editable ? '<button class="btn" type="button" id="saveCategoriesBtn" data-action="save-categories">Save categories</button>' : ''}
+        <span class="hint" id="catsDirty" style="margin:0">${categoriesDirty ? 'Unsaved changes' : 'No unsaved changes'}</span>
       </div>
     </section>
 
@@ -1378,6 +1475,45 @@ function updateRulesDirty() {
   const el = $('#rulesDirty');
   if (!rv || !el) return;
   el.textContent = JSON.stringify(rv.saved) !== JSON.stringify(rv.edit) ? 'Unsaved changes' : 'No unsaved changes';
+}
+
+function updateCategoriesDirty() {
+  const rv = state.rulesView;
+  if (!rv) return;
+  const el = $('#catsDirty');
+  if (el) {
+    el.textContent = JSON.stringify(rv.categories || {}) !== JSON.stringify(rv.categoriesInitial || {})
+      ? 'Unsaved changes'
+      : 'No unsaved changes';
+  }
+  const note = $('#catEffectNote');
+  if (note) note.textContent = categoryEffectText(rv.categories || {});
+}
+
+async function saveCategories() {
+  const rv = state.rulesView;
+  if (!rv || !canEdit()) return false;
+  const catalog = uniq([...(rv.positionCatalog || []), ...Object.keys(rv.categories || {})]);
+  const categories = {};
+  for (const pos of catalog) categories[pos] = normalizeCategory(rv.categories[pos]) || 'other';
+  await state.api.upsert(
+    'position_categories',
+    { folder_id: state.folder.id, categories, updated_by: state.email, updated_at: new Date().toISOString() },
+    'folder_id'
+  );
+  const rows = await state.api.select('position_categories', `folder_id=eq.${enc(state.folder.id)}&select=*`);
+  const saved = rows && rows[0] ? rows[0].categories || categories : categories;
+  rv.categoryRow = rows && rows[0] ? rows[0] : null;
+  rv.positionCatalog = uniq([...(rv.positionCatalog || []), ...Object.keys(saved)]);
+  rv.categories = clone(saved);
+  rv.categoriesInitial = clone(saved);
+  rv.categoryMeta = Object.fromEntries(
+    Object.keys(saved).map((pos) => [pos, { category: saved[pos], source: 'saved', teams: (rv.categoryTeams && rv.categoryTeams[pos]) || [] }])
+  );
+  state.positionCategories = clone(saved);
+  renderRules();
+  toast('Position categories saved. The Schedule tab now uses them.');
+  return true;
 }
 
 async function saveRules(rulesToSave) {
@@ -1899,6 +2035,11 @@ async function onClick(e) {
       await saveRules(state.rulesView.edit);
       return;
     }
+    if (action === 'save-categories') {
+      if (!canEdit()) return;
+      await saveCategories();
+      return;
+    }
     if (action === 'start-ai') {
       await startWithAi();
       return;
@@ -2099,6 +2240,14 @@ async function onChange(e) {
     if (change === 'show-av') {
       state.showAv = !!el.checked;
       if (state.tab === 'schedule' && state.sched) renderSchedule();
+      return;
+    }
+
+    if (change === 'position-category') {
+      const rv = state.rulesView;
+      if (!rv || !canEdit()) return;
+      rv.categories = { ...(rv.categories || {}), [el.dataset.position]: el.value };
+      updateCategoriesDirty();
       return;
     }
 

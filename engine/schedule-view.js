@@ -4,7 +4,7 @@
 // No DOM and no network, so they can be tested and reused on the page.
 
 import { dateParts, isPastMonth, monthLabel } from './dates.js';
-import { isAvPosition } from './av.js';
+import { isAvCategory } from './categories.js';
 
 export const NO_PLANS_MESSAGE =
   'No plans in Planning Center for this month yet. Create them in Planning Center first, then run the schedule.';
@@ -174,8 +174,9 @@ export function plansFromProposal(data) {
 
 // Planning Center plan members grouped by position: one plan -> Map(position ->
 // [{ name, status }]). Declined people, shadow entries and (when hideAv is set)
-// AV positions are left out. Confirmed wins over unconfirmed for the same person.
-function pcoSections(plan, hideAv) {
+// AV-category positions are left out. Confirmed wins over unconfirmed for the
+// same person.
+function pcoSections(plan, hideAv, positionCategories = {}) {
   const sections = new Map();
   for (const m of Array.isArray(plan && plan.members) ? plan.members : []) {
     const name = collapse(m && m.name);
@@ -184,7 +185,7 @@ function pcoSections(plan, hideAv) {
     if (status === 'declined') continue;
     if (m.shadow || isShadowPosition(m.position)) continue;
     const position = collapse(m.position) || 'Team';
-    if (hideAv && isAvPosition(position)) continue;
+    if (hideAv && isAvCategory(position, positionCategories)) continue;
     if (!sections.has(position)) sections.set(position, new Map());
     const people = sections.get(position);
     const prev = people.get(name);
@@ -213,8 +214,9 @@ export function plansForDisplay(plans, options = {}) {
   const positionOrder = Array.isArray(options.positionOrder) ? options.positionOrder : [];
   const list = options.month ? plansForMonth(plans, options.month) : plansForMonth(plans, '');
   const hideAv = !!options.hideAv;
+  const positionCategories = options.positionCategories || {};
   return list.map((plan) => {
-    const byPosition = pcoSections(plan, hideAv);
+    const byPosition = pcoSections(plan, hideAv, positionCategories);
     const grouped = [...byPosition.entries()]
       .map(([position, people]) => ({ position, people }))
       .sort((a, b) => orderPosition(a.position, positionOrder) - orderPosition(b.position, positionOrder) || a.position.localeCompare(b.position));
@@ -277,12 +279,13 @@ export function scheduleTableModel(options = {}) {
   const ignoreAv = !!options.ignoreAv;
   const showAv = options.showAv !== false;
   const hideAv = !showAv;
+  const positionCategories = options.positionCategories || {};
   const positionOrder = (Array.isArray(options.positionOrder) ? options.positionOrder : [])
     .map(collapse)
     .filter(Boolean);
   const plans = plansForMonth(options.plans || [], options.month || '');
   const pco = new Map();
-  for (const plan of plans) pco.set(String(plan.id || ''), pcoSections(plan, hideAv));
+  for (const plan of plans) pco.set(String(plan.id || ''), pcoSections(plan, hideAv, positionCategories));
   const columns = plans.map((plan) => ({
     key: String(plan.id || ''),
     date: String(plan.date || ''),
@@ -294,9 +297,9 @@ export function scheduleTableModel(options = {}) {
   if (mode === 'pco') {
     const present = new Set();
     for (const byPosition of pco.values()) for (const pos of byPosition.keys()) present.add(pos);
-    const ordered = positionOrder.filter((p) => present.has(p) && !(hideAv && isAvPosition(p)));
+    const ordered = positionOrder.filter((p) => present.has(p) && !(hideAv && isAvCategory(p, positionCategories)));
     const extras = [...present]
-      .filter((p) => !ordered.includes(p) && !(hideAv && isAvPosition(p)))
+      .filter((p) => !ordered.includes(p) && !(hideAv && isAvCategory(p, positionCategories)))
       .sort((a, b) => a.localeCompare(b));
     const positions = [...ordered, ...extras];
     const cells = {};
@@ -327,7 +330,7 @@ export function scheduleTableModel(options = {}) {
     times: r.times || [],
   }));
   const schedule = options.schedule || {};
-  const base = positionOrder.filter((p) => !(hideAv && isAvPosition(p)));
+  const base = positionOrder.filter((p) => !(hideAv && isAvCategory(p, positionCategories)));
   // AV rows for glance-only review: only when the folder ignores AV and the
   // quick toggle is on. Their cells come from Planning Center, read-only.
   let avRows = [];
@@ -335,7 +338,7 @@ export function scheduleTableModel(options = {}) {
     const candidates = [];
     const add = (p) => {
       const name = collapse(p);
-      if (name && isAvPosition(name) && !candidates.includes(name)) candidates.push(name);
+      if (name && isAvCategory(name, positionCategories) && !candidates.includes(name)) candidates.push(name);
     };
     for (const p of Array.isArray(options.allPositions) ? options.allPositions : []) add(p);
     for (const byPosition of pco.values()) for (const pos of byPosition.keys()) add(pos);
