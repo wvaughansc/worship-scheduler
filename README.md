@@ -1,6 +1,6 @@
-# Grace Church Worship Scheduler
+# Worship Scheduler
 
-Multi-campus worship scheduling app for Grace Church (Greer, SC). Each Planning Center **service type** is a schedulable **folder**. Leaders sign in with Google, see only the folders on their allowlist, edit a folder's rules with fixed choices, and review a monthly **proposal** built from Planning Center plans, blockouts and other-service assignments.
+Multi-campus worship scheduling app for church worship teams. Each Planning Center **service type** is a schedulable **folder**. Leaders sign in with Google, see only the folders on their allowlist, edit a folder's rules with fixed choices, and review a monthly **proposal** built from Planning Center plans, blockouts and other-service assignments.
 
 The app is read-only toward Planning Center except for one action: an editor can press **Push to PCO** on a saved proposal to add its people to their plan positions. Pushing never sends request emails; the leader sends those from Planning Center. All other paths (sync, live plans, Run) never write to Planning Center.
 
@@ -182,7 +182,7 @@ Auto-populate uses the real Planning Center teams first. The sync reads `/servic
 Every row can be changed and saved per folder; saved categories always win over guesses. The list includes every position Planning Center returns for the folder (teams, service type positions, rules and the month's plans), so a new Planning Center position appears on the next load and is added to the dropdowns even when it is still Other. Changing a category and pressing **Save categories** updates the page view without a full rebuild; the next Run and sync build use the saved categories. Shadow positions (names with "Shadow" in them) are never proposed or kept.
 
 Admins change the folder switch in the **Access** tab Folders table (Ignore AV checkbox on each service type row).
-- **Rules tab.** Position categories (AV, Band, Other) with auto guesses and a Save categories button, per-person table built from the folder's team roster only (the people on that service type's team in Planning Center). Extra people do not get a row. Fixed choices for every person, pair rules, position rules, app-wide default, optional advanced replacement rules and preferences, add-person search across all Planning Center people (a person outside the team gets a flagged note to add them to the team in Planning Center; the next sync brings them into the roster and they get a row), **Start with AI** (one copy action with the current rules file plus the format and people lists), and **Import rules** (check -> diff -> confirm -> save). The scheduling engine uses the same team roster for assignments and workload/rest counts.
+- **Rules tab.** Position categories (AV, Band, Other) with auto guesses and a Save categories button, per-person table built from the folder's team roster only (the people on that service type's team in Planning Center). Extra people do not get a row. Fixed choices for every person, pair rules, position rules, app-wide default, optional advanced replacement rules and preferences, add-person search across all Planning Center people (a person outside the team gets a flagged note to add them to the team in Planning Center; the next sync brings them into the roster and they get a row), **Start with AI** (one copy action with the current rules file plus the full format and people lists: every rule type, field and allowed value, how action/replacement rules match and fire, and three worked JSON examples that pass import), and **Import rules** (check -> diff -> confirm -> save). The scheduling engine uses the same team roster for assignments and workload/rest counts.
 - **History tab.** Last 10 versions with who changed what, and restore.
 - **Access tab (admin).** Turn folders on/off, edit a folder's campus override, set **Ignore AV** per folder, manage the allowlist (email, role, admin, folders, home folder, active).
 
@@ -199,8 +199,8 @@ Rules for the tree (in `engine/campus.js`):
 
 The tree is used everywhere folders are listed or chosen:
 
-- **Access tab, Folders table:** grouped by the tree with expand/collapse. Each service type row shows its folder path and the campus override field (placeholder = fallback campus).
-- **Access tab, Folders they can see:** the same tree with a checkbox per folder node. Ticking a folder node ticks every service type under it, including subfolders. A node shows checked when all are ticked and a partial mark when only some are. The arrow expands/collapses child nodes and service types.
+- **Access tab, Folders table:** grouped by the tree with expand/collapse. Every folder node starts collapsed when the page loads, at every level. Ticked folders do not auto-expand. The expanded state stays while the leader stays on the page. Each service type row shows its folder path and the campus override field (placeholder = fallback campus).
+- **Access tab, Folders they can see:** the same tree with a checkbox per folder node. It also starts fully collapsed, at every level, even when folders are ticked. Ticking a folder node ticks every service type under it, including subfolders. A node shows checked when all are ticked and a partial mark when only some are. The arrow expands/collapses child nodes and service types.
 - **Header Folder picker and home folder dropdown:** nested optgroups in tree order, labelled with the folder path (for example `Greer / Adult Worship`).
 
 Only ticked service types can be chosen as the home folder.

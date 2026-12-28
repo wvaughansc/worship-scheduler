@@ -1,4 +1,4 @@
-// Grace Church Worship Scheduler - browser app (static page, no build step).
+// Worship Scheduler - browser app (static page, no build step).
 // Reads schedules, rules, roster and allowlist from Supabase after Google
 // sign-in. All access checks are enforced by Supabase row level security.
 
@@ -248,7 +248,7 @@ function wireGate() {
 }
 function signInHtml(errorMsg) {
   return `
-    <h1>Grace Church Worship Scheduler</h1>
+    <h1>Worship Scheduler</h1>
     <p>Sign in with your Google account. Access is limited to leaders on the allowlist.</p>
     <div class="g-actions"><button class="btn" id="gateSignIn" type="button">Sign in with Google</button></div>
     ${errorMsg ? `<div class="err" role="alert">${esc(errorMsg)}</div>` : ''}`;
@@ -1869,21 +1869,14 @@ async function loadAccess() {
     state.api.select('service_types', 'select=*&order=name.asc'),
   ]);
   state.allFolders = folderRows || [];
+  // Every Planning Center folder starts collapsed when the page loads. Keep
+  // the expanded state while the leader stays on the page.
+  const prevAccess = state.access;
   state.access = {
     allow: (allowRows || []).map((r) => ({ ...r, folders: [...(r.folders || [])] })),
-    expanded: new Set(),
-    foldersExpanded: new Set(),
+    expanded: prevAccess && prevAccess.expanded instanceof Set ? prevAccess.expanded : new Set(),
+    foldersExpanded: prevAccess && prevAccess.foldersExpanded instanceof Set ? prevAccess.foldersExpanded : new Set(),
   };
-  const tree = buildFolderTree(state.allFolders || []);
-  for (const node of tree) state.access.foldersExpanded.add(node.key);
-  // Start with every folder that already has ticked service types expanded.
-  for (const flat of flattenFolderTree(tree)) {
-    for (const row of state.access.allow) {
-      if (folderNodeSelectionState(flat.node, row.folders) !== 'none') {
-        state.access.expanded.add(`${row.email}|${flat.key}`);
-      }
-    }
-  }
   renderHeader();
   renderAccess();
 }
