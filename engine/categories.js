@@ -11,7 +11,7 @@ export const POSITION_CATEGORIES = [
   {
     value: 'av',
     label: 'AV',
-    hint: 'Hidden when Show AV positions is off. Left out of Greer builds, conflicts and workload when the folder ignores AV.',
+    hint: 'Hidden when Show AV positions is off. Left out of the plan, conflicts and workload when the folder ignores AV.',
   },
   {
     value: 'band',

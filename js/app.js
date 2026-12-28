@@ -256,7 +256,7 @@ function signInHtml(errorMsg) {
 function notAllowedHtml() {
   return `
     <h1>Not on the allowlist</h1>
-    <p>This Google account (<strong>${esc(state.email)}</strong>) is not allowed to see any folders yet. Ask Will Vaughan to add your email to the allowlist and give you a folder.</p>
+    <p>This Google account (<strong>${esc(state.email)}</strong>) is not allowed to see any folders yet. Ask the app administrator to add your email to the allowlist and give you a folder.</p>
     <div class="g-actions"><button class="btn secondary" id="gateSignOut" type="button">Sign out</button></div>`;
 }
 function setupHtml() {
@@ -1445,7 +1445,7 @@ function personRowHtml(name) {
       <details class="share"><summary>${share.length ? `${share.length} selected` : 'Choose names'}</summary><div class="share-list">${shareList}</div></details>
       ${share.length ? `<div class="person-pos">${esc(share.join(', '))}</div>` : ''}
     </td>
-    <td><input type="text" class="ignore-input" data-input="person-ignore" data-person="${esc(name)}" value="${esc(ignoreText)}" placeholder="e.g. Cabin" aria-label="Ignore other assignments for ${esc(name)}" ${dis}></td>
+    <td><input type="text" class="ignore-input" data-input="person-ignore" data-person="${esc(name)}" value="${esc(ignoreText)}" placeholder="e.g. Other Team" aria-label="Ignore other assignments for ${esc(name)}" ${dis}></td>
     <td><input type="text" class="note-input" data-input="person-note" data-person="${esc(name)}" value="${esc((rule && rule.note) || '')}" placeholder="Optional note (not used by scheduler)" ${dis}></td>
   </tr>`;
 }
@@ -1606,7 +1606,7 @@ function renderRules() {
   html += `
     <section class="card">
       <h2>Rules for ${esc(folder.name)}</h2>
-      <p class="hint">Rules belong to this folder only. Students, Forge and other folders have their own separate rules. The scheduler never counts service in other folders. ${rv.savedRow ? `Current version ${rv.savedRow.version}${rv.savedRow.updated_by ? `, last changed by ${esc(rv.savedRow.updated_by)}` : ''}.` : 'No saved rules yet; the defaults below apply until you save.'}</p>
+      <p class="hint">Rules belong to this folder only. Other folders have their own separate rules. The scheduler never counts service in other folders. ${rv.savedRow ? `Current version ${rv.savedRow.version}${rv.savedRow.updated_by ? `, last changed by ${esc(rv.savedRow.updated_by)}` : ''}.` : 'No saved rules yet; the defaults below apply until you save.'}</p>
       <div class="toolbar">
         ${editable ? `<button class="btn" type="button" data-action="save-rules">Save rules</button>` : ''}
         <button class="btn secondary" type="button" data-action="start-ai">Start with AI</button>
@@ -1627,7 +1627,7 @@ function renderRules() {
 
     <section class="card" id="positionCategoriesCard">
       <h2>Position categories</h2>
-      <p class="hint">Each position in this folder is AV, Band or Other. AV positions are hidden when Show AV positions is off, and Greer builds leave AV positions out of the plan, conflicts and workload when the folder ignores AV. Band positions are the band and vocal roles. Other positions stay normal. The first guess comes from the Planning Center team, then from the position name. Change any row, then press Save categories. New Planning Center positions appear here on the next load as Other if there is no guess.</p>
+      <p class="hint">Each position in this folder is AV, Band or Other. AV positions are hidden when Show AV positions is off, and the build leaves AV positions out of the plan, conflicts and workload when the folder ignores AV. Band positions are the band and vocal roles. Other positions stay normal. The first guess comes from the Planning Center team, then from the position name. Change any row, then press Save categories. New Planning Center positions appear here on the next load as Other if there is no guess.</p>
       <p class="hint" id="catEffectNote">${esc(categoryEffectText(rv.categories || {}))}</p>
       ${categoryRowsHtml()}
       <div class="toolbar">
@@ -1638,7 +1638,7 @@ function renderRules() {
 
     <section class="card">
       <h2>People and rules</h2>
-      <p class="hint">Only people on this folder's team in Planning Center are listed. Changes are made with fixed choices only. "Default position" strongly prefers that position for the person. "Ignore other assignments" hides matching team or position names in other services from conflict checks and previous-month workload (for example: Cabin). Notes are for people and are ignored by the scheduler.</p>
+      <p class="hint">Only people on this folder's team in Planning Center are listed. Changes are made with fixed choices only. "Default position" strongly prefers that position for the person. "Ignore other assignments" hides matching team or position names in other services from conflict checks and previous-month workload (for example: Other Team). Notes are for people and are ignored by the scheduler.</p>
       <div class="table-wrap">
         <table class="rules-table">
           <thead><tr><th>Person</th><th>How often</th><th>Max per month</th><th>Schedule first</th><th>Exempt from rest rules</th><th>Default position</th><th>Can't share a Sunday with</th><th>Ignore other assignments</th><th>Note</th></tr></thead>
@@ -1672,7 +1672,7 @@ function renderRules() {
 
     <section class="card">
       <h2>Replacement rules</h2>
-      <p class="hint">The replacement serves in place of the other person in that position, up to the monthly limit, when available. For example: Max Borden replaces Will Vaughan as Worship Leader, up to 5 services a month.</p>
+      <p class="hint">The replacement serves in place of the other person in that position, up to the monthly limit, when available. For example: Leader B replaces Leader A in Position X, up to 5 services a month.</p>
       ${replacementRows ? `<div class="table-wrap"><table class="rules-table"><thead><tr><th>Replacement</th><th>Replaces</th><th>Position</th><th>Monthly limit</th><th>When</th><th></th></tr></thead><tbody>${replacementRows}</tbody></table></div>` : '<p class="muted">No replacement rules.</p>'}
       <div class="toolbar"><button class="btn secondary small" type="button" data-action="add-replacement" ${dis}>Add replacement rule</button></div>
     </section>

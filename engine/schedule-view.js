@@ -523,7 +523,7 @@ export function pushCounts(proposal, scheduleOverride) {
 }
 
 // Confirmation text before a push. Example:
-// "Push 24 people to 3 Greer plans? Requests will still need to go out from Planning Center."
+// "Push 24 people to 3 home campus plans? Requests will still need to go out from Planning Center."
 export function pushConfirmMessage({ people, plans, campus } = {}) {
   const p = Math.max(0, Number(people) || 0);
   const n = Math.max(0, Number(plans) || 0);

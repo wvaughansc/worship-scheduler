@@ -68,7 +68,7 @@ export function toggleCampusSelection(selectedIds, campusFolderIds, checked) {
 // ---------- Planning Center folder tree ----------
 //
 // A service type row stored from the sync has folder_path (for example
-// "Greer / Adult Worship"), pco_campus, folder_id and folder_name. The tree is
+// "Campus 1 / Service A"), pco_campus, folder_id and folder_name. The tree is
 // built from those rows only, so the page makes no extra network calls.
 //
 // Rules:
