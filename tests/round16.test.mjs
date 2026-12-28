@@ -23,30 +23,43 @@ import { validateRules } from '../engine/rules.js';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8');
 
-const FOLDER_ID = '1620967';
-const FOLDER_NAME = 'Greer 9am & 11am Service';
-const POSITIONS = [
-  'Worship Leader',
-  'Host',
-  'Vocals',
-  'Keys',
-  'Bass Guitar',
-  'Drums',
-  'Electric Guitar',
-  'Strings',
-];
+const FOLDER_ID = '1000001';
+const FOLDER_NAME = 'Campus 1 Service';
+const POSITIONS = ['Position A', 'Position B', 'Position C', 'Position D', 'Position E', 'Position F'];
 const ROSTER = [
+  'Leader A',
+  'Leader B',
+  'Volunteer A',
+  'Volunteer B',
+  'Volunteer C',
+  'Volunteer D',
+  'Volunteer E',
+  'Volunteer F',
+  'Volunteer G',
+  'Volunteer H',
+  'Volunteer I',
+];
+const REAL_GREER_TERMS = [
   'Will Vaughan',
-  'Todd Singletary',
   'Max Borden',
   'Scott Lundin',
+  'Todd Singletary',
+  'Jo Pracht',
+  'Brittany Saunders',
+  'Fran Snoap',
   'Jenn Davis',
   'Chris Davis',
   'Tyler King',
   'Laura Lynn King',
   'Hannah Williams',
-  'Brittany Saunders',
   'Garrett DuBose',
+  'Greer',
+  'Pelham',
+  'Spartanburg',
+  'Greenville',
+  'Grace',
+  'Adult Worship',
+  'Cabin',
 ];
 
 // ---------- 1. Access tab folders start collapsed ----------
@@ -108,7 +121,7 @@ test('leader-visible page text and AI prompt contain no Grace wording', () => {
   const prompt = buildAiPrompt({
     folder: { id: FOLDER_ID, name: FOLDER_NAME },
     rules: { schemaVersion: SCHEMA_VERSION },
-    roster: ROSTER.map((name) => ({ name, positions: ['Vocals'] })),
+    roster: ROSTER.map((name) => ({ name, positions: ['Position C'] })),
     pcoPeople: [],
     positions: POSITIONS,
   });
@@ -131,7 +144,7 @@ test('the copied AI prompt explains every rule type, field, allowed value and ho
   const prompt = buildAiPrompt({
     folder: { id: FOLDER_ID, name: FOLDER_NAME },
     rules: { schemaVersion: SCHEMA_VERSION },
-    roster: ROSTER.map((name) => ({ name, positions: ['Vocals'] })),
+    roster: ROSTER.map((name) => ({ name, positions: ['Position C'] })),
     pcoPeople: [],
     positions: POSITIONS,
   });
@@ -161,13 +174,13 @@ test('the copied AI prompt explains every rule type, field, allowed value and ho
     assert.match(text, /12 top-level (keys|fields)/i);
   }
 
-  // Will's actual rules are shown as worked examples.
-  assert.match(prompt, /Max Borden replaces Will Vaughan as Worship Leader/i);
+  // Neutral placeholder rules are shown as worked examples.
+  assert.match(prompt, /Volunteer A replaces Leader A in Position A/i);
   assert.match(prompt, /"when": "when_available"/);
   assert.match(prompt, /"maxPerMonth": 5/);
-  assert.match(prompt, /"ignoreOtherAssignments": \[\s*"Cabin"\s*\]/);
+  assert.match(prompt, /"ignoreOtherAssignments": \[\s*"Other Team"\s*\]/);
   assert.match(prompt, /"frequency": "twice_a_month"/);
-  assert.match(prompt, /"defaultPosition": "Worship Leader"/);
+  assert.match(prompt, /"defaultPosition": "Position A"/);
   assert.match(prompt, /"priority": true/);
   assert.match(prompt, /"exemptRest": true/);
   assert.match(prompt, /"rule": "last_resort"/);
@@ -175,6 +188,36 @@ test('the copied AI prompt explains every rule type, field, allowed value and ho
   assert.match(prompt, /"rule": "never_same_sunday"/);
   assert.match(prompt, /"preference": "avoid"/);
   assert.match(prompt, /"preference": "prefer"/);
+});
+
+test('the prompt text and worked examples contain no real Greer names, campuses or teams', () => {
+  const format = describeRulesFormat();
+  const prompt = buildAiPrompt({
+    folder: { id: FOLDER_ID, name: FOLDER_NAME },
+    rules: { schemaVersion: SCHEMA_VERSION },
+    roster: ROSTER.map((name) => ({ name, positions: ['Position C'] })),
+    pcoPeople: [],
+    positions: POSITIONS,
+  });
+  for (const [label, text] of [['rules format', format], ['copied prompt', prompt]]) {
+    for (const term of REAL_GREER_TERMS) {
+      const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      assert.ok(!new RegExp(escaped, 'i').test(text), `${label} must not contain ${term}`);
+    }
+  }
+  // The prompt files must not carry real names, campuses or teams either.
+  for (const rel of ['engine/rules-format.js', 'engine/ai-prompt.js']) {
+    const source = read(rel);
+    for (const term of REAL_GREER_TERMS) {
+      const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      assert.ok(!new RegExp(escaped, 'i').test(source), `${rel} must not contain ${term}`);
+    }
+  }
+  // Real details are replaced by neutral placeholders.
+  assert.match(format, /Campus 1 Service/);
+  assert.match(format, /Leader A/);
+  assert.match(format, /Volunteer A/);
+  assert.match(format, /Position A/);
 });
 
 test('worked JSON examples in the prompt are complete rules files that pass import validation', () => {
@@ -192,9 +235,9 @@ test('worked JSON examples in the prompt are complete rules files that pass impo
   };
 
   const topics = blocks.join('\n');
-  assert.match(topics, /Max Borden/);
-  assert.match(topics, /Scott Lundin/);
-  assert.match(topics, /"defaultPosition": "Worship Leader"/);
+  assert.match(topics, /Volunteer A/);
+  assert.match(topics, /Volunteer G/);
+  assert.match(topics, /"defaultPosition": "Position A"/);
   assert.match(topics, /"frequency": "twice_a_month"/);
   assert.match(topics, /"ignoreOtherAssignments"/);
   assert.match(topics, /"replacements"/);
@@ -219,7 +262,7 @@ test('worked JSON examples in the prompt are complete rules files that pass impo
   const prompt = buildAiPrompt({
     folder: { id: FOLDER_ID, name: FOLDER_NAME },
     rules: { schemaVersion: SCHEMA_VERSION },
-    roster: ROSTER.map((name) => ({ name, positions: ['Vocals'] })),
+    roster: ROSTER.map((name) => ({ name, positions: ['Position C'] })),
     pcoPeople: [],
     positions: POSITIONS,
   });

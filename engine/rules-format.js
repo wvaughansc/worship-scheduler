@@ -118,66 +118,65 @@ export function preferenceLabel(value) {
 }
 
 // Complete worked examples. Every example is a full rules file that passes
-// validation for a folder with the example positions and people listed in the
-// AI prompt (Will Vaughan, Max Borden, Scott Lundin and others). The prompt
-// tells the AI to keep the same shape and swap in names and positions from the
-// real folder.
+// validation for a folder with the neutral placeholder positions and people
+// used here (Leader A, Volunteer A and others). The prompt tells the AI to
+// keep the same shape and swap in exact names and positions from the real folder.
 const EXAMPLE_POSITIONS = [
-  'Worship Leader',
-  'Host',
-  'Vocals',
-  'Keys',
-  'Bass Guitar',
-  'Drums',
-  'Electric Guitar',
-  'Strings',
+  'Position A',
+  'Position B',
+  'Position C',
+  'Position D',
+  'Position E',
+  'Position F',
 ];
-const EXAMPLE_REQUIRED = ['Worship Leader', 'Host', 'Vocals', 'Drums', 'Bass Guitar', 'Keys'];
+const EXAMPLE_REQUIRED = ['Position A', 'Position B', 'Position C', 'Position D'];
+const EXAMPLE_FOLDER_ID = '1000001';
+const EXAMPLE_FOLDER_NAME = 'Campus 1 Service';
 
 export function exampleRulesFiles() {
   return [
     {
-      name: 'Action (replacement) rule: Max Borden replaces Will Vaughan when available, Will is the default Worship Leader',
+      name: 'Action (replacement) rule: Volunteer A replaces Leader A when available; Leader A is the default Position A lead',
       rules: {
         schemaVersion: SCHEMA_VERSION,
-        folderId: '1620967',
-        folderName: 'Greer 9am & 11am Service',
+        folderId: EXAMPLE_FOLDER_ID,
+        folderName: EXAMPLE_FOLDER_NAME,
         positions: EXAMPLE_POSITIONS.slice(),
         requiredPositions: EXAMPLE_REQUIRED.slice(),
-        slotsPerPosition: { Vocals: 2 },
+        slotsPerPosition: { 'Position C': 2 },
         defaults: { frequency: 'once_a_month', noBackToBack: true },
         people: {
-          'Will Vaughan': {
+          'Leader A': {
             frequency: 'every_week',
             priority: true,
             exemptRest: true,
-            defaultPosition: 'Worship Leader',
-            note: 'Default worship leader.',
+            defaultPosition: 'Position A',
+            note: 'Default Position A lead.',
           },
-          'Todd Singletary': {
+          'Leader B': {
             frequency: 'every_week',
             priority: true,
             exemptRest: true,
-            defaultPosition: 'Host',
-            note: 'Host.',
+            defaultPosition: 'Position B',
+            note: 'Position B lead.',
           },
-          'Max Borden': {
+          'Volunteer A': {
             frequency: 'no_limit',
             maxPerMonth: 5,
-            positions: ['Worship Leader', 'Keys'],
-            note: 'Leads in place of Will Vaughan up to 5 services a month when available; otherwise plays keys.',
+            positions: ['Position A', 'Position E'],
+            note: 'Fills Position A in place of Leader A up to 5 services a month when available; otherwise fills Position E.',
           },
         },
         pairs: [],
         positionRules: [],
         replacements: [
           {
-            for: 'Will Vaughan',
-            by: 'Max Borden',
-            position: 'Worship Leader',
+            for: 'Leader A',
+            by: 'Volunteer A',
+            position: 'Position A',
             when: 'when_available',
             maxPerMonth: 5,
-            note: 'Max Borden replaces Will Vaughan as Worship Leader when available, up to 5 services a month.',
+            note: 'Volunteer A replaces Leader A in Position A when available, up to 5 services a month.',
           },
         ],
         preferences: [],
@@ -187,35 +186,35 @@ export function exampleRulesFiles() {
       name: 'Twice-a-month limits, a last-resort pair rule, a position rule and soft preferences',
       rules: {
         schemaVersion: SCHEMA_VERSION,
-        folderId: '1620967',
-        folderName: 'Greer 9am & 11am Service',
+        folderId: EXAMPLE_FOLDER_ID,
+        folderName: EXAMPLE_FOLDER_NAME,
         positions: EXAMPLE_POSITIONS.slice(),
         requiredPositions: EXAMPLE_REQUIRED.slice(),
-        slotsPerPosition: { Vocals: 2 },
+        slotsPerPosition: { 'Position C': 2 },
         defaults: { frequency: 'once_a_month', noBackToBack: true },
         people: {
-          'Jenn Davis': {
+          'Volunteer B': {
             frequency: 'twice_a_month',
-            note: 'Vocals. Up to twice a month.',
+            note: 'Position C. Up to twice a month.',
           },
-          'Chris Davis': {
+          'Volunteer C': {
             frequency: 'no_limit',
-            note: 'Drums.',
+            note: 'Position D.',
           },
-          'Hannah Williams': {
+          'Volunteer D': {
             frequency: 'twice_a_month',
             maxPerMonth: 2,
-            note: 'Vocals. Up to twice a month.',
+            note: 'Position C. Up to twice a month.',
           },
-          'Brittany Saunders': {
+          'Volunteer E': {
             frequency: 'once_a_month',
             maxPerMonth: 2,
-            note: 'Strings. Twice a month is the maximum; once is preferable.',
+            note: 'Position F. Twice a month is the maximum; once is preferable.',
           },
         },
         pairs: [
           {
-            people: ['Chris Davis', 'Jenn Davis'],
+            people: ['Volunteer C', 'Volunteer B'],
             rule: 'last_resort',
             note: 'Never together except as a last resort.',
           },
@@ -223,48 +222,48 @@ export function exampleRulesFiles() {
         positionRules: [
           {
             rule: 'never_same_sunday',
-            positions: ['Electric Guitar', 'Strings'],
-            note: 'Electric guitar and strings never on the same Sunday.',
+            positions: ['Position E', 'Position F'],
+            note: 'Position E and Position F never in the same service.',
           },
         ],
         replacements: [],
         preferences: [
           {
-            person: 'Garrett DuBose',
-            position: 'Bass Guitar',
+            person: 'Volunteer F',
+            position: 'Position E',
             preference: 'avoid',
-            note: 'Garrett is primarily an electric guitar player.',
+            note: 'Volunteer F is primarily a Position F player.',
           },
         ],
       },
     },
     {
-      name: 'Ignore another-service assignment (Scott Lundin and his Cabin team) plus a hard never-together pair',
+      name: 'Ignore another-service assignment (Volunteer G and their Other Team) plus a hard never-together pair',
       rules: {
         schemaVersion: SCHEMA_VERSION,
-        folderId: '1620967',
-        folderName: 'Greer 9am & 11am Service',
+        folderId: EXAMPLE_FOLDER_ID,
+        folderName: EXAMPLE_FOLDER_NAME,
         positions: EXAMPLE_POSITIONS.slice(),
         requiredPositions: EXAMPLE_REQUIRED.slice(),
         slotsPerPosition: {},
         defaults: { frequency: 'once_a_month', noBackToBack: true },
         people: {
-          'Scott Lundin': {
-            ignoreOtherAssignments: ['Cabin'],
-            note: 'Bass guitar preferred. Ignore his Cabin assignment when checking conflicts and workload.',
+          'Volunteer G': {
+            ignoreOtherAssignments: ['Other Team'],
+            note: 'Position E preferred. Ignore their Other Team assignment when checking conflicts and workload.',
           },
-          'Tyler King': {
+          'Volunteer H': {
             frequency: 'no_limit',
-            note: 'Drums.',
+            note: 'Position D.',
           },
-          'Laura Lynn King': {
+          'Volunteer I': {
             frequency: 'no_limit',
-            note: 'Keys.',
+            note: 'Position F.',
           },
         },
         pairs: [
           {
-            people: ['Tyler King', 'Laura Lynn King'],
+            people: ['Volunteer H', 'Volunteer I'],
             rule: 'never_together',
             note: 'They must never serve in the same service.',
           },
@@ -273,8 +272,8 @@ export function exampleRulesFiles() {
         replacements: [],
         preferences: [
           {
-            person: 'Scott Lundin',
-            position: 'Bass Guitar',
+            person: 'Volunteer G',
+            position: 'Position E',
             preference: 'prefer',
             note: '',
           },
@@ -298,7 +297,7 @@ export function describeRulesFormat() {
   lines.push('- "folderName": the folder name (text, for people reading the file).');
   lines.push('- "positions": array of position names used in this folder. Use only the position names listed for this folder. Shadow positions (names with "Shadow") are never scheduled.');
   lines.push('- "requiredPositions": array of position names that must be filled in every service. If the array is omitted, every position in "positions" is required. The checker marks an empty required position as critical.');
-  lines.push('- "slotsPerPosition": object from position name to a whole number (1 to 5). Positions not listed need 1 person. Example: {"Vocals": 2}.');
+  lines.push('- "slotsPerPosition": object from position name to a whole number (1 to 5). Positions not listed need 1 person. Example: {"Position C": 2}.');
   lines.push('- "defaults": the app-wide default rule object for people who have no personal rule:');
   lines.push('    - "frequency": one of the frequency values below. The usual default is "once_a_month".');
   lines.push('    - "noBackToBack": true or false, default true. true means a person should not serve on two services 7 days apart or less. It adds a strong penalty and the checker flags it for people whose frequency is not "every_week" or "every_other_week" and who do not have "exemptRest": true. The check also crosses month boundaries.');
@@ -329,8 +328,8 @@ export function describeRulesFormat() {
   lines.push('- "exemptRest": true or false, default false. true means the back-to-back rest rule (7 days or less, including month boundaries) does not penalize or flag this person. Weekly and every-other-week people are already outside the rest rule.');
   lines.push('- "cannotShareSundayWith": array of person names. This person must never serve in the same service as those people (same hard rule as "never_together"). Names must be known people and not this person.');
   lines.push('- "defaultPosition": a position name from this folder. The scheduler strongly prefers this person in that position when they are scheduled (large score bonus) and avoids putting them in another position unless needed (penalty). The checker marks an assignment outside the default position for attention.');
-  lines.push('- "ignoreOtherAssignments": array of text matches such as ["Cabin"]. Each match is checked without case against the team name and position name of the person\'s assignments in OTHER Planning Center service types (assignments in this same folder are never ignored). A match is skipped in availability and conflict checks, is never shown as a conflict or other commitment, and does not count in previous-month workload for this folder. Example: a person with a Cabin team assignment that should not block worship service scheduling has ["Cabin"].');
-  lines.push('- "positions": array of position names, or null. Leave null or omit to use the positions this person has on the team in Planning Center. Set it only to override (for example ["Worship Leader", "Keys"] for someone who fills two roles).');
+  lines.push('- "ignoreOtherAssignments": array of text matches such as ["Other Team"]. Each match is checked without case against the team name and position name of the person\'s assignments in OTHER Planning Center service types (assignments in this same folder are never ignored). A match is skipped in availability and conflict checks, is never shown as a conflict or other commitment, and does not count in previous-month workload for this folder. Example: a person with an assignment in a team named "Other Team" that should not block this folder has ["Other Team"].');
+  lines.push('- "positions": array of position names, or null. Leave null or omit to use the positions this person has on the team in Planning Center. Set it only to override (for example ["Position A", "Position E"] for someone who fills two roles).');
   lines.push('- "onTeam": true or false. Informational only. false means the person is not on the team in Planning Center yet. The scheduler can only schedule people on the folder team in Planning Center.');
   lines.push('- "note": optional free text (up to 1000 characters). The scheduler ignores this text.');
   lines.push('');
