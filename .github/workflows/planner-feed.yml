@@ -1,0 +1,38 @@
+name: Planner feed
+
+# Refreshes the live data for Will's planner page (Read only toward every source):
+#   - Google Calendar: secret iCal addresses (GCAL_ICS_URLS)
+#   - Notion: open tasks in the Tasks database (NOTION_TOKEN)
+#   - Planning Center: upcoming Greer 9am & 11am Service plans (PCO_CLIENT_*)
+# Writes the results to the planner_feed table in Supabase. No secret is ever printed.
+
+on:
+  schedule:
+    - cron: "17,47 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: planner-feed
+  cancel-in-progress: false
+
+jobs:
+  feed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Refresh planner feed
+        run: node scripts/planner-feed.mjs
+        env:
+          PCO_CLIENT_ID: ${{ secrets.PCO_CLIENT_ID }}
+          PCO_CLIENT_SECRET: ${{ secrets.PCO_CLIENT_SECRET }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
+          GCAL_ICS_URLS: ${{ secrets.GCAL_ICS_URLS }}
