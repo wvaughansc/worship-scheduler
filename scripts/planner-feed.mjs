@@ -15,6 +15,7 @@
 const PCO_BASE = 'https://api.planningcenteronline.com/services/v2';
 const PCO_SERVICE_TYPE = '1620967'; // Greer 9am & 11am Service
 const NOTION_TASKS_DB = '35499770-df84-807d-94b8-e55757e298ac';
+const NOTION_TASKS_DS = '35499770-df84-800c-a737-000b2a9d93ba';
 const TZ = 'America/New_York';
 const DAYS_BACK = 14;
 const DAYS_AHEAD = 120;
@@ -234,7 +235,7 @@ function guessArea(title) {
 
 /* ---------- Google Calendar (secret iCal addresses) ---------- */
 async function fetchGoogle(env) {
-  const urls = String(env.GCAL_ICS_URLS || '').split(/[\s,]+/).map(function (s) { return s.trim(); }).filter(Boolean);
+  const urls = String(env.GCAL_ICS_URLS || env.GCAL_ICS_URL || '').split(/[\s,]+/).map(function (s) { return s.trim(); }).filter(Boolean);
   if (!urls.length) return { ok: false, error: 'setup_needed' };
   const merged = new Map();
   for (const url of urls) {
@@ -256,6 +257,15 @@ function plainTitle(prop) {
   if (!prop || !Array.isArray(prop.title)) return '';
   return prop.title.map(function (t) { return t.plain_text || ''; }).join('').trim();
 }
+async function fetchNotionQuery(token, body) {
+  const headers = { Authorization: 'Bearer ' + token, 'Notion-Version': '2025-09-03', 'Content-Type': 'application/json' };
+  const init = { method: 'POST', headers: headers, body: JSON.stringify(body) };
+  let res = await fetch('https://api.notion.com/v1/data_sources/' + NOTION_TASKS_DS + '/query', init);
+  if (res.status === 404 || res.status === 400) {
+    res = await fetch('https://api.notion.com/v1/databases/' + NOTION_TASKS_DB + '/query', init);
+  }
+  return res;
+}
 async function fetchNotionTasks(env) {
   const token = String(env.NOTION_TOKEN || '').trim();
   if (!token) return { ok: false, error: 'setup_needed' };
@@ -268,11 +278,7 @@ async function fetchNotionTasks(env) {
       page_size: 100,
     };
     if (cursor) body.start_cursor = cursor;
-    const res = await fetch('https://api.notion.com/v1/databases/' + NOTION_TASKS_DB + '/query', {
-      method: 'POST',
-      headers: { Authorization: 'Bearer ' + token, 'Notion-Version': '2025-09-03', 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
+    const res = await fetchNotionQuery(token, body);
     if (!res.ok) throw new Error('notion_http_' + res.status);
     const data = await res.json();
     for (const row of data.results || []) {
