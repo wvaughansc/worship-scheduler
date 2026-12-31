@@ -36,3 +36,4 @@ jobs:
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
           GCAL_ICS_URLS: ${{ secrets.GCAL_ICS_URLS }}
+          GCAL_ICS_URL: ${{ secrets.GCAL_ICS_URL }}
